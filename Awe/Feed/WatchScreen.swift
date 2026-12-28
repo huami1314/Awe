@@ -50,6 +50,8 @@ struct WatchScreen: View {
     @State private var page = UUID()
     /// 第一次进来给一次手势提示
     @AppStorage("guide.seen") private var guideSeen = false
+    /// 胶囊上方的文案和弹幕按钮默认藏起来，设置里可以打开。点开面板照样看得到全文
+    @AppStorage("caption.hidden") private var hidesCaption = true
     @Namespace private var glass
 
     /// 横屏视频（宽大于高）才给横过来看
@@ -112,10 +114,10 @@ struct WatchScreen: View {
                     VStack(spacing: 12) {
                         // 面板开着、正在拖进度时让画面干净
                         let hidesText = isClean || theater || docks || scrub != nil || writes || post.live != nil
-                        if !hidesText, !post.isGallery {
+                        if !hidesText, !hidesCaption, !post.isGallery {
                             DanmakuSwitch(write: write).frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 6).padding(.bottom, -14).transition(.opacity)
                         }
-                        if !hidesText, !post.words.isEmpty {
+                        if !hidesText, !hidesCaption, !post.words.isEmpty {
                             CaptionText(post: post, isOpen: readsAll, hit: $captionHit).id(post.id).padding(.horizontal, 6)
                                 .padding(.trailing, !hasStrip && (width - 460) / 2 <= CornerButtons.size.width + 24 ? CornerButtons.size.width + 4 : 0).transition(.opacity)
                         }
@@ -420,7 +422,7 @@ struct WatchScreen: View {
             if writes {
                 DanmakuBar { try await model.pool.sendDanmaku($0) } close: { withAnimation(.smooth(duration: 0.3)) { writes = false } }
             } else {
-                if !post.isGallery, post.live == nil { DanmakuSwitch(write: write).padding(.trailing, -20) }
+                if !hidesCaption, !post.isGallery, post.live == nil { DanmakuSwitch(write: write).padding(.trailing, -20) }
                 GlassBar(post: post, model: model, isCompact: true, locksSpeed: locksSpeed, scrub: $scrub) {}
                 step("上一条", "chevron.up", -1).disabled(model.index == 0)
                 step("下一条", "chevron.down", 1)
