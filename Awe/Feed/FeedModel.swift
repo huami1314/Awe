@@ -27,6 +27,8 @@ final class FeedModel: Hashable {
     @ObservationIgnored private var resumes = false
     /// 界面要刷新列表时调用（重新拉取 / 插入 / 删除）
     @ObservationIgnored var onChange: ((_ reset: Bool) -> Void)?
+    /// 当前视频的评论区（含滚动位置）。面板关掉也留着，刷到下一条时释放
+    @ObservationIgnored private var commentCache: (postID: String, model: CommentsModel)?
 
     /// 宽屏上打开就带着正文和评论，看图文笔记用
     @ObservationIgnored var opensDetail = false
@@ -111,6 +113,17 @@ final class FeedModel: Hashable {
         FeedModel { c in (try await client.livePosts(reset: c == nil), "more") }
     }
 
+    func comments(for post: Post) -> CommentsModel {
+        if let cache = commentCache, cache.postID == post.id { return cache.model }
+        let model = CommentsModel(post)
+        commentCache = (post.id, model)
+        return model
+    }
+
+    private func releaseComments(keeping postID: String? = nil) {
+        if let cache = commentCache, cache.postID != postID { commentCache = nil }
+    }
+
     static func nearby(_ client: AweClient) -> FeedModel {
         FeedModel { _ in
             guard let city = Locator.shared.city else { return ([], nil) }
@@ -135,6 +148,7 @@ final class FeedModel: Hashable {
             hasMore = r.1 != nil
             index = 0
             phase = posts.isEmpty ? .empty : .ready
+            releaseComments()
             onChange?(true)
         } catch is CancellationError {
         } catch AweError.needsLogin { phase = .needsLogin }
@@ -157,6 +171,7 @@ final class FeedModel: Hashable {
 
     func reset() {
         pool.stop()
+        releaseComments()
         posts = []
         cursor = nil
         hasMore = true
@@ -166,7 +181,10 @@ final class FeedModel: Hashable {
     }
 
     /// 从墙上点开某一条
-    func start(at i: Int) { if posts.indices.contains(i) { index = i } }
+    func start(at i: Int) {
+        if posts.indices.contains(i) { index = i }
+        releaseComments(keeping: current?.id)
+    }
 
     func loadMore() async {
         guard !loading, hasMore else { return }
@@ -186,6 +204,7 @@ final class FeedModel: Hashable {
         guard posts.indices.contains(i) else { return }
         let forward = i >= index
         if i != index { index = i }
+        releaseComments(keeping: posts[i].id)
         pool.focus(posts[i])
         Seen.add(posts[i])
         AweClient.shared.reportWatching(posts[i], previousSeen: !forward)
@@ -195,6 +214,7 @@ final class FeedModel: Hashable {
     func advancePiP(to i: Int) {
         guard posts.indices.contains(i) else { return }
         index = i
+        releaseComments(keeping: posts[i].id)
         pool.pipAdvance(to: posts[i])
         Seen.add(posts[i])
         AweClient.shared.reportWatching(posts[i], previousSeen: false)
@@ -218,6 +238,7 @@ final class FeedModel: Hashable {
         guard let i = posts.firstIndex(of: post) else { return }
         posts.remove(at: i)
         if index >= posts.count { index = max(posts.count - 1, 0) }
+        releaseComments(keeping: current?.id)
         onChange?(false)
     }
 }
