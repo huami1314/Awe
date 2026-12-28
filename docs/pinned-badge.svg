@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="156" height="96" viewBox="0 0 52 32" fill="none" role="img" aria-label="置顶">
+  <defs>
+    <filter id="pinBadgeShadow" x="-15%" y="-25%" width="130%" height="160%">
+      <feDropShadow dx="0" dy="1.2" stdDeviation="1.4" flood-color="#000000" flood-opacity="0.22"/>
+    </filter>
+  </defs>
+  <g filter="url(#pinBadgeShadow)">
+    <rect x="3" y="3" width="46" height="24" rx="12" fill="#FFFFFF"/>
+  </g>
+  <text x="26" y="19.6" text-anchor="middle"
+        font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif"
+        font-size="13" font-weight="600" letter-spacing="0.6" fill="#000000">置顶</text>
+</svg>
