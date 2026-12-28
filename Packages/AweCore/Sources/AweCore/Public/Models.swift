@@ -81,6 +81,8 @@ public struct Post: Identifiable, Hashable, Sendable {
     public var shares: Int { raw.stats.share }
     public var isLiked: Bool { (raw.userDigged ?? 0) > 0 }
     public var isCollected: Bool { (raw.isCollect ?? 0) > 0 }
+    /// 作者主页置顶的作品
+    public var isPinned: Bool { (raw.isTop ?? 0) == 1 }
     public var music: String { raw.music }
     /// 「3小时前发布 · 作者声明：内容由AI生成」这类说明
     public var note: String? { raw.metadataText() }

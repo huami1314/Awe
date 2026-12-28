@@ -155,13 +155,26 @@ struct PostGrid: View {
                         .foregroundStyle(.white).shadow(color: .black.opacity(0.5), radius: 2, y: 0.5)
                         .padding(.horizontal, 7).padding(.vertical, 6)
                 }
+                .overlay(alignment: .topLeading) {
+                    if post.isPinned {
+                        Text("置顶")
+                            .font(.system(size: 10, weight: .semibold))
+                            .tracking(0.4)
+                            .foregroundStyle(.black)
+                            .padding(.horizontal, 8)
+                            .frame(height: 18)
+                            .background(.white, in: .capsule)
+                            .padding(6)
+                            .accessibilityLabel("置顶")
+                    }
+                }
                 .overlay { if watched { WatchedMark() } }
                 .contentShape(.rect)
         }
         .buttonStyle(.plain)
         .id(post.id)
         .matchedTransitionSource(id: post.id, in: zoom) { $0.clipShape(.rect(cornerRadius: 0)) }
-        .accessibilityLabel(watched ? "刚刚看过，\(post.caption)" : post.caption)
+        .accessibilityLabel((watched ? "刚刚看过，" : "") + (post.isPinned ? "置顶，" : "") + post.caption)
         .onAppear { if post.id == list.items.last?.id { Task { await list.loadMore() } } }
     }
 
@@ -207,7 +220,7 @@ private struct WatchedMark: View {
 
 extension View {
     /// 页面底下浮一个「刚刚看过」，点了滚回那条
-    func watchedJump(_ resume: GridResume) -> some View {
+    func watchedJump(_ resume: GridResume, bottom: CGFloat = 12) -> some View {
         overlay(alignment: .bottomTrailing) {
             if let id = resume.watched {
                 Button { resume.scroll(id) } label: {
@@ -215,7 +228,7 @@ extension View {
                         .padding(.horizontal, 14).frame(height: 40).contentShape(.capsule)
                 }
                 .buttonStyle(.plain).glassEffect(.regular.tint(.page.opacity(0.5)), in: .capsule)
-                .padding(.trailing, 16).padding(.bottom, 12)
+                .padding(.trailing, 16).padding(.bottom, bottom)
                 .transition(.move(edge: .trailing).combined(with: .opacity))
             }
         }

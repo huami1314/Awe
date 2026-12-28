@@ -106,16 +106,23 @@ struct AuthorScreen: View {
                         }
                     }
                 }
-                if let live {
-                    liveEntry(live)
-                        .padding(.horizontal, 16).padding(.top, 14)
-                        .matchedTransitionSource(id: "profile-live", in: zoom)
-                }
                 Text("作品 \(profile?.works.short ?? "")").font(.headline).frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 16).padding(.top, 22).padding(.bottom, 10)
                 PostGrid(list: list, name: author.name, resume: resume)
             }
         }
-        .watchedJump(resume)
+        .contentMargins(.bottom, live == nil ? 0 : 76, for: .scrollContent)
+        .watchedJump(resume, bottom: live == nil ? 12 : 76)
+        .overlay(alignment: .bottom) {
+            if let live {
+                LiveDock(room: live) { openLive(live) }
+                    .frame(maxWidth: 520)
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, 8)
+                    .matchedTransitionSource(id: "profile-live", in: zoom)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+        }
+        .animation(.smooth(duration: 0.3), value: live?.id)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
@@ -165,38 +172,9 @@ struct AuthorScreen: View {
         Task { do { try await client.setFollowed(author, on) } catch { withAnimation { followed = !on }; router.handle(error) } }
     }
 
-    private func liveEntry(_ room: LiveRoom) -> some View {
-        Button {
-            LiveLineup.rooms = [room]
-            router.open(.live(room, "profile-live", zoom))
-        } label: {
-            HStack(spacing: 10) {
-                ZStack {
-                    Circle().fill(Color.brand).frame(width: 34, height: 34)
-                    Image(systemName: "dot.radiowaves.left.and.right")
-                        .font(.system(size: 14, weight: .bold)).foregroundStyle(.white)
-                }
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("直播中").font(.subheadline.weight(.semibold)).foregroundStyle(.primary)
-                    if !room.title.isEmpty {
-                        Text(room.title).font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                    }
-                }
-                Spacer(minLength: 8)
-                if !room.viewers.isEmpty {
-                    Text("\(room.viewers)人观看").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
-                }
-                Image(systemName: "chevron.right").font(.footnote.weight(.semibold)).foregroundStyle(.tertiary)
-            }
-            .padding(.horizontal, 12)
-            .frame(height: room.title.isEmpty ? 48 : 56)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(Color.card, in: .rect(cornerRadius: 16))
-            .overlay { RoundedRectangle(cornerRadius: 16).strokeBorder(.primary.opacity(0.06), lineWidth: 1) }
-            .contentShape(.rect(cornerRadius: 16))
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel(room.title.isEmpty ? "直播中，点击进入直播间" : "直播中，\(room.title)，点击进入直播间")
+    private func openLive(_ room: LiveRoom) {
+        LiveLineup.rooms = [room]
+        router.open(.live(room, "profile-live", zoom))
     }
 }
 
