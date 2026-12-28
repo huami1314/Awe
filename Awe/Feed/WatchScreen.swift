@@ -2,7 +2,7 @@
 import AweCore
 import SwiftUI
 
-/// 看视频。画面上只有底下一条玻璃，其余都在它里面
+/// 全屏看视频。主频道支持左右滑动切换。
 struct WatchScreen: View {
     let model: FeedModel
     var isFront = true
@@ -52,6 +52,10 @@ struct WatchScreen: View {
             // 展开的 Duo 和 iPad 够宽，面板停在视频旁边；窄屏从底下长上来
             let isWide = geo.size.width >= 744 || (geo.size.width >= 640 && geo.size.width > geo.size.height)
             let fold = geo.fold, width = geo.size.width + safe.leading + safe.trailing
+            // 横屏首页上下两排共用安全区左边距，底部留白与频道栏上方接近。
+            let alignWithTabs = isMain && !UIDevice.isIPhoneDuo && isWide && width > full
+            let barBottom = max(Self.barBottom(safe), alignWithTabs ? 24 : 0)
+            let textInset: CGFloat = alignWithTabs ? 0 : 6
             // 半折时面板一直在：立着用在下半屏，当书拿在右半边
             let side = fold.map { $0.isTabletop ? 0 : width - $0.first.maxX } ?? 0
             // 宽屏：胶囊原地长成面板，停在左边
@@ -86,10 +90,10 @@ struct WatchScreen: View {
                         // 面板开着、正在拖进度时让画面干净
                         let hidesText = isClean || docks || scrub != nil || writes || post.live != nil
                         if !hidesText, !post.isGallery {
-                            DanmakuSwitch(write: write).frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 6).padding(.bottom, -14).transition(.opacity)
+                            DanmakuSwitch(write: write).frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, textInset).padding(.bottom, -14).transition(.opacity)
                         }
                         if !hidesText, !post.words.isEmpty {
-                            CaptionText(post: post, isOpen: readsAll, hit: $captionHit).id(post.id).padding(.horizontal, 6)
+                            CaptionText(post: post, isOpen: readsAll, hit: $captionHit).id(post.id).padding(.horizontal, textInset)
                                 .padding(.trailing, !hasStrip && (width - 460) / 2 <= CornerButtons.size.width + 24 ? CornerButtons.size.width + 4 : 0).transition(.opacity)
                         }
                         if post.isGallery, !docks, !isClean { PageBar(clock: model.pool.clock).padding(.horizontal, 16).allowsHitTesting(false) }
@@ -97,7 +101,7 @@ struct WatchScreen: View {
                             DanmakuBar { try await model.pool.sendDanmaku($0) } close: { withAnimation(.smooth(duration: 0.3)) { writes = false } }
                                 .transition(.blurReplace)
                         } else if isWide {
-                            dock(post, isOpen: docks, height: full - safe.top - 8 - Self.barBottom(safe))
+                            dock(post, isOpen: docks, height: full - safe.top - 8 - barBottom)
                                 .matchedTransitionSource(id: "panel", in: glass)
                                 .transition(.blurReplace)
                         } else {
@@ -116,10 +120,9 @@ struct WatchScreen: View {
                         // 竖屏视频两边空着的时候，玻璃条收在画面里面
                         .frame(maxWidth: isWide ? docks ? Self.sideWidth : 340 : barWidth(media, in: box.width - strip), alignment: .leading)
                         .padding(.horizontal, 12)
-                        // 系统栏在左边时，面板要让开它；胶囊矮，碰不到
-                        .padding(.leading, docks ? safe.leading : 0)
+                        .padding(.leading, docks || alignWithTabs ? safe.leading : 0)
                         .padding(.trailing, isWide ? 0 : strip)
-                        .padding(.bottom, Self.barBottom(safe))
+                        .padding(.bottom, barBottom)
                         // 宽屏放左下角，中间留给视频自带的字幕
                         // 下限写 0，尺寸就只跟屏幕走。不然展开的面板比安全区高，整层会被它撑住，画面铺不到屏幕底
                         .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity, alignment: isWide ? .bottomLeading : .bottom)
@@ -132,7 +135,7 @@ struct WatchScreen: View {
                         .padding(.leading, docks ? Self.sideWidth + 12 + safe.leading : 0)
                         .padding(.trailing, fold == nil ? safe.trailing : side)
                         // 当书拿时底下还有进度条，让到它上面
-                        .padding(.bottom, below > 40 ? below + 12 : docks ? Self.barBottom(safe) : Self.barBottom(safe) + 56)
+                        .padding(.bottom, below > 40 ? below + 12 : docks ? barBottom : barBottom + 56)
                         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
                         .allowsHitTesting(false)
                         .transition(.opacity)
@@ -157,26 +160,33 @@ struct WatchScreen: View {
                   if !fold.isTabletop {
                       // 当书拿：进度和前后翻放左页底下，和右页的输入框在一条线上。作者和文案右页里有，这里不重复
                       controls(post).padding(.horizontal, 16)
-                          .padding(.bottom, Self.barBottom(safe))
+                          .padding(.bottom, barBottom)
                           .frame(width: fold.first.width, height: fold.first.height, alignment: .bottom)
                           .position(x: fold.first.midX, y: fold.first.midY)
                           .transition(.opacity)
                   }
               }
               if isMain {
-                  StreamFlash(stream: router.stream, isSwiping: isSwiping)
-                      .position(x: (width - safe.trailing + safe.leading) / 2, y: press.barY)
+                  if UIDevice.isIPhoneDuo {
+                      StreamFlash(stream: router.stream, isSwiping: isSwiping)
+                          .position(x: (width - safe.trailing + safe.leading) / 2, y: press.barY)
+                  } else if !isClean, !writes, scrub == nil, !showsPanel {
+                      StreamBar(showsSearch: !hasStrip)
+                          .padding(.leading, safe.leading + 12)
+                          .padding(.trailing, safe.trailing + 12)
+                          .position(x: width / 2, y: press.barY)
+                  }
               }
               if !hasStrip, !isClean {
                   // 胶囊旁边放得下就和它齐平，放不下就在它上面；桌面那样立着时在上半屏的画面角上
                   let isBeside = (width - 460) / 2 > CornerButtons.size.width + 24
-                  let bottom = fold.map { $0.first.maxY - 20 } ?? full - Self.barBottom(safe) - (isBeside ? 0 : 54 + 12)
+                  let bottom = fold.map { $0.first.maxY - 20 } ?? full - barBottom - (isBeside ? 0 : 54 + 12)
                   CornerButtons(press: press, isOpen: isToolsUp, title: isMain ? "消息" : "返回", symbol: isMain ? "bubble" : "chevron.backward",
                                 badge: isMain ? router.allUnread : 0, isShown: sheetHeight <= 40 && !writes && scrub == nil) { isMain ? router.open(.messages) : router.back() }
                       .position(x: width - (isBeside ? 20 : 12) - CornerButtons.size.width / 2, y: bottom - CornerButtons.size.height / 2)
               }
               WatchTools(model: model, isMain: isMain, press: press, namesOnRight: press.center.x < width / 2,
-                         room: hasStrip ? full - press.center.y - (isWide ? 0 : Self.barBottom(safe) + 54 - 10) : press.center.y, opensUp: !hasStrip, isOpen: $showsTools) { up in
+                         room: hasStrip ? full - press.center.y - (isWide ? 0 : barBottom + 54 - 10) : press.center.y, opensUp: !hasStrip, isOpen: $showsTools) { up in
                   isToolsUp = up
                   // 从底下长上来的面板会盖住工具条；停在旁边的不碍事
                   if up, !isWide { showsPanel = false }
@@ -216,9 +226,15 @@ struct WatchScreen: View {
         .navigationBarTitleDisplayMode(.inline)
         .onGeometryChange(for: Bool.self) { max($0.safeAreaInsets.leading, $0.safeAreaInsets.trailing) > 40 } action: { hasStrip = $0; showsTools = false }
         .toolbar {
-            // 侧边最多两颗：私信有未读，一直看得见；别的都在工具里
+            // 直板机横屏时由系统排列搜索和菜单，避免浮层压在工具栏下。
             if hasStrip, !isClean {
                 if isMain {
+                    if !UIDevice.isIPhoneDuo, !writes, scrub == nil, !showsPanel {
+                        ToolbarItem(placement: .topBarTrailing) {
+                            Button("搜索", systemImage: "magnifyingglass") { router.open(.search) }
+                        }
+                        ToolbarSpacer(.fixed, placement: .topBarTrailing)
+                    }
                     ToolbarItem(placement: .topBarTrailing) { Button("消息", systemImage: "bubble") { router.open(.messages) }.badge(router.allUnread) }
                 } else {
                     ToolbarItem(placement: .topBarLeading) { Button("返回", systemImage: "chevron.backward", action: router.back) }

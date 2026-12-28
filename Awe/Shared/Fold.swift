@@ -1,6 +1,20 @@
 // SPDX-License-Identifier: GPL-3.0-only
 import SwiftUI
 
+extension UIDevice {
+    // 折痕只在半折时生效。用机型区分，内外屏都沿用 Duo 的布局。
+    static let isIPhoneDuo: Bool = {
+        #if targetEnvironment(simulator)
+        let model = ProcessInfo.processInfo.environment["SIMULATOR_MODEL_IDENTIFIER"]
+        #else
+        var info = utsname()
+        guard uname(&info) == 0 else { return false }
+        let model = withUnsafeBytes(of: &info.machine) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }
+        #endif
+        return model == "iPhone19,4"
+    }()
+}
+
 /// 半折时折痕把屏幕分成的两块。坐标从屏幕左上角算起，已经让开折痕本身
 struct Fold: Equatable {
     /// 上下两块：立在桌上，像笔记本。左右两块：像翻开的书

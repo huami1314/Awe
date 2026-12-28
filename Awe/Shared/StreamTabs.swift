@@ -58,6 +58,58 @@ struct StreamTabs: View {
     }
 }
 
+/// 全屏首页固定显示频道名，避免长城市名挤掉搜索按钮。
+struct StreamBar: View {
+    let showsSearch: Bool
+    @Environment(Router.self) private var router
+    @State private var picksCity = false
+    @Namespace private var selection
+
+    var body: some View {
+        HStack(spacing: 0) {
+            let streams = StreamOrder.shared.shown
+            HStack(spacing: 0) {
+                ForEach(streams, id: \.self) { stream in
+                    let selected = router.stream == stream
+                    Button {
+                        if selected, stream == .nearby { picksCity = true }
+                        else { withAnimation(.smooth(duration: 0.3)) { router.stream = stream } }
+                    } label: {
+                        Text(stream == .nearby ? "同城" : stream.title)
+                            .font(.headline).lineLimit(1).minimumScaleFactor(0.7)
+                            .foregroundStyle(.white.opacity(selected ? 1 : 0.75))
+                            .frame(maxWidth: .infinity, minHeight: 44)
+                            .background {
+                                if selected {
+                                    Capsule().fill(.white.opacity(0.2))
+                                        .matchedGeometryEffect(id: "current", in: selection)
+                                }
+                            }
+                            .contentShape(.rect)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityAddTraits(selected ? .isSelected : [])
+                }
+            }
+            .frame(maxWidth: CGFloat(streams.count) * 76)
+            .padding(3)
+            .glassEffect(.regular.tint(.black.opacity(0.15)), in: .capsule)
+            .animation(.smooth(duration: 0.22), value: router.stream)
+            .sensoryFeedback(.selection, trigger: router.stream)
+            Spacer(minLength: 12)
+            if showsSearch {
+                Button { router.open(.search) } label: {
+                    Image(systemName: "magnifyingglass").font(.title3.weight(.semibold))
+                        .frame(width: 50, height: 50)
+                }
+                .buttonStyle(.plain).glassEffect(.regular.interactive(), in: .circle)
+                .accessibilityLabel("搜索")
+            }
+        }
+        .sheet(isPresented: $picksCity) { CityPicker().preferredColorScheme(.dark) }
+    }
+}
+
 /// 看视频时左右划换流，顶上浮出现在这一条的名字，停稳一秒就走。同城的名字点了是换城市
 struct StreamFlash: View {
     let stream: Stream
