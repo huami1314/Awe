@@ -12,6 +12,7 @@ struct SettingsScreen: View {
     @State private var guest = LiveGuest.shared
     @AppStorage(Appearance.key) private var appearance = 0
     @AppStorage("play.autonext") private var autoNext = false
+    @AppStorage("live.background") private var liveBackground = false
 
     var body: some View {
         Form {
@@ -57,12 +58,15 @@ struct SettingsScreen: View {
                     ))
                     .tint(.green)
                     .disabled(!guest.isConfigured)
+                    Toggle("进入直播间后默认后台播放", isOn: $liveBackground)
+                        .tint(.green)
                 } header: {
                     Text("直播")
                 } footer: {
-                    Text(guest.isConfigured
-                         ? "每次进入直播间默认使用游客身份；关闭后默认使用账号身份。进入直播间后可在顶部切换当前房间身份。"
-                         : "先在「游客身份」中获取独立游客 ttwid，获取后会自动开启。")
+                    Text((guest.isConfigured
+                          ? "每次进入直播间默认使用游客身份；关闭后默认使用账号身份。进入直播间后可在顶部切换当前房间身份。"
+                          : "先在「游客身份」中获取独立游客 ttwid，获取后会自动开启。")
+                         + "\n开启「进入直播间后默认后台播放」后，进入直播间再回到主屏幕，直播音频会继续播放。")
                 }
                 danmaku
                 Section("存储") {

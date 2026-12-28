@@ -94,6 +94,7 @@ private struct LivePage: View {
     @Environment(Router.self) private var router
     @Environment(\.scenePhase) private var phase
     @AppStorage("live.flying") private var flies = false
+    @AppStorage("live.background") private var backgroundPlayback = false
     @State private var player = LivePlayer()
     @State private var chat = LiveChat()
     @State private var isClear = false
@@ -204,7 +205,9 @@ private struct LivePage: View {
                 return
             }
             try? await Task.sleep(for: .milliseconds(200))
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, isCurrent else { return }
+            // 没开后台播放时，退到后台就不在后台偷偷连流
+            if phase == .background, !backgroundPlayback { return }
             await enter()
         }
         .onDisappear { connectToken += 1; player.close(); chat.close() }
@@ -224,7 +227,9 @@ private struct LivePage: View {
             switch new {
             case .active where hasLeft: hasLeft = false; Task { await connect(identity) }
             case .active: player.setSuspended(false)
+            case .background where backgroundPlayback: break
             case .background: hasLeft = true; connectToken += 1; player.close(); chat.close()
+            case .inactive where backgroundPlayback: break
             default: player.setSuspended(true)
             }
         }
