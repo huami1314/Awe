@@ -169,7 +169,7 @@ struct WatchScreen: View {
                         .transition(.opacity)
                 }
                 // 玻璃条被面板盖住的时候，倍速提示浮在画面上
-                if let b = model.pool.boost, below > 40 || docks {
+                if let b = model.pool.boost, model.current?.live == nil, below > 40 || docks {
                     SpeedLabel(speed: b, locks: locksSpeed).padding(.horizontal, 18).frame(height: 44).glassEffect(.regular, in: .capsule)
                         .padding(.top, safe.top + 12).padding(.trailing, safe.trailing)
                         .frame(maxHeight: .infinity, alignment: .top)
