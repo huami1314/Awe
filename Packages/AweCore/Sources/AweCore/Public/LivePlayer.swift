@@ -21,11 +21,11 @@ public final class LivePlayer {
         }
     }
 
-    public func open(_ room: LiveRoom) async {
+    public func open(_ room: LiveRoom, identity: LiveIdentity = .account) async {
         error = nil
         isWaiting = true
         do {
-            let r = try await AweClient.shared.resolve(room)
+            let r = try await AweClient.shared.resolve(room, identity: identity)
             try Task.checkCancellation()
             guard !r.streams.isEmpty else { throw AweError.failed("直播已结束") }
             AudioSession.activate()

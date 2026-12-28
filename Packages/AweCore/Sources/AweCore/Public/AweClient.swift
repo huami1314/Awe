@@ -355,7 +355,14 @@ public final class AweClient {
     }
 
     /// 关注列表里的房间只有封面没有播放地址，点开时再取
-    public func resolve(_ room: LiveRoom) async throws -> LiveRoom {
+    public func resolve(_ room: LiveRoom, identity: LiveIdentity = .account) async throws -> LiveRoom {
+        // 配置了独立游客身份时，游客直播间按游客数据仓重新解析线路，不复用账号列表里的流地址
+        if identity == .guest, LiveGuest.shared.isConfigured {
+            guard let resolved = await DYLiveGuestRuntime.shared.resolve(webRid: room.webRid) else {
+                throw AweError.failed("无法以游客身份进入直播间")
+            }
+            return resolved
+        }
         guard room.streams.isEmpty else { return room }
         let r = await bridge.resolveFollowRoom(webRid: room.webRid)
         guard let first = r.items.first else { throw AweError.failed("直播已结束") }

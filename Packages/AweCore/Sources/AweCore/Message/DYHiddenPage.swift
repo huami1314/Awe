@@ -19,15 +19,20 @@ final class DYHiddenPage: NSObject, WKNavigationDelegate {
     private let scripts: [String]
     private let tag: String
     private let idleSeconds: Double
+    private let dataStore: WKWebsiteDataStore
+    private let loginHelpers: Bool
     private var release: Task<Void, Never>?
     private(set) var failed = false
     /// 建网页之前再加点自己的东西
     var configure: ((WKWebViewConfiguration) -> Void)?
 
-    init(tag: String, scripts: [String] = [], idleSeconds: Double) {
+    init(tag: String, scripts: [String] = [], idleSeconds: Double,
+         dataStore: WKWebsiteDataStore? = nil, loginHelpers: Bool = true) {
         self.tag = tag
         self.scripts = scripts
         self.idleSeconds = idleSeconds
+        self.dataStore = dataStore ?? .default()
+        self.loginHelpers = loginHelpers
     }
 
     func open(_ url: URL) -> WKWebView? {
@@ -80,14 +85,16 @@ final class DYHiddenPage: NSObject, WKNavigationDelegate {
 
     private func make() -> WKWebView {
         let cfg = WKWebViewConfiguration()
-        cfg.websiteDataStore = .default()
+        cfg.websiteDataStore = dataStore
         cfg.mediaTypesRequiringUserActionForPlayback = .all
         cfg.allowsInlineMediaPlayback = true
         cfg.allowsPictureInPictureMediaPlayback = false
         cfg.userContentController.addUserScript(WKUserScript(source: DouyinBridge.noMediaJS, injectionTime: .atDocumentStart, forMainFrameOnly: false))
         for s in scripts { cfg.userContentController.addUserScript(WKUserScript(source: s, injectionTime: .atDocumentEnd, forMainFrameOnly: true)) }
-        DYTrustLogin.install(in: cfg)
-        DYLogoutBlock.install(in: cfg)
+        if loginHelpers {
+            DYTrustLogin.install(in: cfg)
+            DYLogoutBlock.install(in: cfg)
+        }
         configure?(cfg)
         let w = WKWebView(frame: CGRect(x: 0, y: 0, width: 1200, height: 800), configuration: cfg)
         w.customUserAgent = DouyinWeb.userAgent
