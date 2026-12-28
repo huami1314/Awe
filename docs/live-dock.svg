@@ -30,9 +30,9 @@
   </g>
   <rect x="16.75" y="24.75" width="356.5" height="54.5" rx="27.25" stroke="url(#glassEdge)" stroke-width="1.5"/>
   <g fill="#FE2C55">
-    <rect x="32" y="45.5" width="2.6" height="13" rx="1.3"/>
-    <rect x="38.7" y="45.5" width="2.6" height="13" rx="1.3"/>
-    <rect x="45.4" y="45.5" width="2.6" height="13" rx="1.3"/>
+    <rect x="32" y="45" width="2.6" height="13" rx="1.3"/>
+    <rect x="38.7" y="48" width="2.6" height="10" rx="1.3"/>
+    <rect x="45.4" y="51" width="2.6" height="7" rx="1.3"/>
   </g>
   <text x="58" y="56.8" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'PingFang SC', sans-serif" font-size="14" font-weight="600" fill="#111318">用户直播中</text>
   <text x="133" y="56.8" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'PingFang SC', sans-serif" font-size="13.5" font-weight="400" fill="#5E6270">聊聊最近的新歌</text>
