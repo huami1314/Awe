@@ -74,8 +74,12 @@ struct AuthorScreen: View {
     @Environment(Router.self) private var router
     @State private var profile: Profile?
     @State private var followed: Bool
+    @State private var followLoaded = false
+    @State private var followHaptic = 0
+    @State private var live: LiveRoom?
     @State private var list: Paged<Post>
     @State private var resume = GridResume()
+    @Namespace private var zoom
 
     init(author: Author) {
         self.author = author
@@ -90,13 +94,22 @@ struct AuthorScreen: View {
                     if !client.isMe(author) {
                         Button("私信", systemImage: "bubble") { message() }
                             .labelStyle(.iconOnly).fontWeight(.semibold).buttonStyle(.bordered).buttonBorderShape(.circle).foregroundStyle(.primary)
-                        Button(followed ? "已关注" : "关注") { toggle() }
-                            .font(.subheadline.weight(.semibold))
-                            .buttonStyle(.bordered)
-                            .buttonBorderShape(.capsule)
-                            .foregroundStyle(followed ? .secondary : .primary)
-                            .sensoryFeedback(.success, trigger: followed) { old, new in !old && new }
+                        if followLoaded {
+                            Button(followed ? "已关注" : "关注") { toggle() }
+                                .font(.subheadline.weight(.semibold))
+                                .buttonStyle(.bordered)
+                                .buttonBorderShape(.capsule)
+                                .foregroundStyle(followed ? .secondary : .primary)
+                                .sensoryFeedback(.success, trigger: followHaptic)
+                        } else {
+                            ProgressView().controlSize(.small).frame(width: 60, height: 32)
+                        }
                     }
+                }
+                if let live {
+                    liveEntry(live)
+                        .padding(.horizontal, 16).padding(.top, 14)
+                        .matchedTransitionSource(id: "profile-live", in: zoom)
                 }
                 Text("作品 \(profile?.works.short ?? "")").font(.headline).frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 16).padding(.top, 22).padding(.bottom, 10)
                 PostGrid(list: list, name: author.name, resume: resume)
@@ -110,18 +123,33 @@ struct AuthorScreen: View {
             }
         }
         .task {
+            // 先拉取关注状态，避免搜索进来时把「已关注」误显示成「关注」再触发提示
+            await loadFollow()
             async let works: Void = list.loadMore()
+            async let liveTask: LiveRoom? = client.liveRoom(of: author)
             do { profile = try await client.profile(author) } catch { router.handle(error) }
-            if client.session == .signedIn { followed = await client.isFollowing(author) }
+            live = await liveTask
             await works
         }
+        .onChange(of: client.generation) { Task { await loadFollow() } }
     }
 
     private func refresh() async {
+        await loadFollow()
         async let works: Void = list.reload()
+        async let liveTask: LiveRoom? = client.liveRoom(of: author)
         if let p = try? await client.profile(author) { profile = p }
-        if client.session == .signedIn { followed = await client.isFollowing(author) }
+        live = await liveTask
         await works
+    }
+
+    private func loadFollow() async {
+        if client.session == .signedIn {
+            followed = await client.isFollowing(author)
+        } else {
+            followed = author.isFollowed
+        }
+        followLoaded = true
     }
 
     private func message() {
@@ -133,7 +161,42 @@ struct AuthorScreen: View {
         guard client.session == .signedIn else { router.showsLogin = true; return }
         let on = !followed
         withAnimation(.snappy) { followed = on }
+        if on { followHaptic += 1 }
         Task { do { try await client.setFollowed(author, on) } catch { withAnimation { followed = !on }; router.handle(error) } }
+    }
+
+    private func liveEntry(_ room: LiveRoom) -> some View {
+        Button {
+            LiveLineup.rooms = [room]
+            router.open(.live(room, "profile-live", zoom))
+        } label: {
+            HStack(spacing: 10) {
+                ZStack {
+                    Circle().fill(Color.brand).frame(width: 34, height: 34)
+                    Image(systemName: "dot.radiowaves.left.and.right")
+                        .font(.system(size: 14, weight: .bold)).foregroundStyle(.white)
+                }
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("直播中").font(.subheadline.weight(.semibold)).foregroundStyle(.primary)
+                    if !room.title.isEmpty {
+                        Text(room.title).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                    }
+                }
+                Spacer(minLength: 8)
+                if !room.viewers.isEmpty {
+                    Text("\(room.viewers)人观看").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                }
+                Image(systemName: "chevron.right").font(.footnote.weight(.semibold)).foregroundStyle(.tertiary)
+            }
+            .padding(.horizontal, 12)
+            .frame(height: room.title.isEmpty ? 48 : 56)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Color.card, in: .rect(cornerRadius: 16))
+            .overlay { RoundedRectangle(cornerRadius: 16).strokeBorder(.primary.opacity(0.06), lineWidth: 1) }
+            .contentShape(.rect(cornerRadius: 16))
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(room.title.isEmpty ? "直播中，点击进入直播间" : "直播中，\(room.title)，点击进入直播间")
     }
 }
 

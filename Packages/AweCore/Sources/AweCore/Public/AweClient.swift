@@ -354,6 +354,13 @@ public final class AweClient {
         return ((try? await bridge.fetchFollowLive()) ?? []).map(LiveRoom.init)
     }
 
+    /// 用户主页的直播状态；正在直播时返回可进入的直播间
+    public func liveRoom(of author: Author) async -> LiveRoom? {
+        guard let sec = author.secUid, !sec.isEmpty else { return nil }
+        guard let room = await DYLiveStatus.room(sec: sec) else { return nil }
+        return LiveRoom(room)
+    }
+
     /// 关注列表里的房间只有封面没有播放地址，点开时再取
     public func resolve(_ room: LiveRoom, identity: LiveIdentity = .account) async throws -> LiveRoom {
         // 配置了独立游客身份时，游客直播间按游客数据仓重新解析线路，不复用账号列表里的流地址
