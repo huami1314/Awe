@@ -55,6 +55,7 @@ struct SettingsScreen: View {
                         get: { guest.entryEnabled },
                         set: { guest.setEntryEnabled($0) }
                     ))
+                    .tint(.green)
                     .disabled(!guest.isConfigured)
                 } header: {
                     Text("直播")
