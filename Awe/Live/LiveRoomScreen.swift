@@ -186,7 +186,9 @@ private struct LivePage: View {
         .task(id: isCurrent) {
             guard isCurrent else { player.close(); chat.close(); return }
             try? await Task.sleep(for: .milliseconds(200))
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, isCurrent else { return }
+            // 退到后台时不再重新连流
+            if phase == .background { return }
             await connect()
         }
         .task(id: "\(isCurrent)|\(client.session)") {
@@ -255,7 +257,11 @@ private struct LivePage: View {
             host
             Spacer(minLength: 0)
             audience(faces)
-            Button("关闭", systemImage: "xmark") { router.back() }
+            Button("关闭", systemImage: "xmark") {
+                player.close()
+                chat.close()
+                router.back()
+            }
                 .labelStyle(.iconOnly).font(.system(size: 15, weight: .semibold)).buttonStyle(.plain)
                 .frame(width: 44, height: 44).contentShape(.circle)
                 .glassEffect(.regular, in: .circle)
