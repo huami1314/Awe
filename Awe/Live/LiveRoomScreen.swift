@@ -327,7 +327,12 @@ private struct LivePage: View {
                 host(tight: tight, limit: hostLimit)
                 Spacer(minLength: 0)
                 audience
-                Button("关闭", systemImage: "xmark") { router.back() }
+                Button("关闭", systemImage: "xmark") {
+                    connectToken += 1
+                    player.close()
+                    chat.close()
+                    router.back()
+                }
                     .labelStyle(.iconOnly).font(.system(size: 15, weight: .semibold)).buttonStyle(.plain)
                     .frame(width: 44, height: 44).contentShape(.circle)
                     .glassEffect(.regular, in: .circle)

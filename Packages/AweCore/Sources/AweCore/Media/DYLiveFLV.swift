@@ -57,6 +57,14 @@ final class DYLiveFLV: NSObject, URLSessionDataDelegate, @unchecked Sendable {
 
     func open(_ urls: [URL]) {
         queue.async { [self] in
+            // 同一个对象再次打开时，先把上一条连接和计时器彻底停掉
+            timer?.cancel()
+            timer = nil
+            session?.invalidateAndCancel()
+            session = nil
+            sync.setRate(0, time: .zero)
+            video.flush(removingDisplayedImage: true) {}
+            audio.flush()
             streams = urls
             attempt = 0
             skipped = 0
@@ -78,7 +86,8 @@ final class DYLiveFLV: NSObject, URLSessionDataDelegate, @unchecked Sendable {
             timer = nil
             session?.invalidateAndCancel()
             session = nil
-            sync.setRate(0, time: .zero)
+            reset()
+            heldAt = nil
             video.flush(removingDisplayedImage: true) {}
             audio.flush()
         }
@@ -96,8 +105,9 @@ final class DYLiveFLV: NSObject, URLSessionDataDelegate, @unchecked Sendable {
             let since = heldAt.map { Date.now.timeIntervalSince($0) } ?? 0
             heldAt = nil
             guard isPlaying else { return }
-            if since > 15 { connect(); return }
-            sync.setRate(1, time: CMTime(seconds: max(sync.currentTime().seconds, last - 1.2), preferredTimescale: 1000))
+            // 短时间暂停直接从原时钟接着放；停得久了重新连，避免跳时间时视频等关键帧而声音先走造成不同步
+            if since > 1.5 { connect(); return }
+            sync.rate = 1
         }
     }
 
