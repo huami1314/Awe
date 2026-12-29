@@ -112,7 +112,7 @@ private let channelRowHeight: CGFloat = 40
 private let channelLine = CGSize(width: 15, height: 2.5)
 private let channelGap: CGFloat = 3
 
-/// 视频页顶部的频道胶囊。点按或下拉展开纵向菜单，横滑时临时显示相邻频道。
+/// 视频页顶部的频道胶囊。点按或下拉展开，长按滑选，横滑时临时显示相邻频道。
 struct ChannelBar: View {
     @Environment(Router.self) private var router
     /// 纵向菜单是否展开
@@ -121,10 +121,11 @@ struct ChannelBar: View {
     let isSwiping: Bool
 
     @State private var pull: CGFloat = 0
-    @State private var resting = ChannelMotion()
-    @State private var transition: ChannelTransition?
     @GestureState private var dragging = false
     @State private var dragOrigin: CGFloat = 0
+    @State private var selection: ChannelSelection?
+    @State private var resting = ChannelMotion()
+    @State private var transition: ChannelTransition?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var horizontalExpanded = false
     @State private var horizontalVisible = false
@@ -132,6 +133,10 @@ struct ChannelBar: View {
     @State private var picksCity = false
 
     private var threshold: CGFloat { min(32, ChannelStrip.travel(streams.count) * 0.45) }
+
+    // 展开期间只记录指尖位置。等玻璃和文字都回到静止帧后，才显示选区、允许松手选台。
+    private var readyToSelect: Bool { expanded && transition == nil && resting.progress == 1 }
+    private var visibleSlide: ChannelSlide? { readyToSelect ? selection?.slide : nil }
 
     /// 展开时当前频道固定在第一位，其余按设置里的顺序排列
     private var streams: [Stream] {
@@ -167,16 +172,25 @@ struct ChannelBar: View {
                 let panelWidth = width(for: channels)
                 let textHeight = UIFont.preferredFont(forTextStyle: .subheadline).lineHeight
                 TimelineView(.animation(paused: transition == nil)) { _ in
-                    ChannelStrip(motion: transition?.current ?? resting, pull: pull, width: panelWidth,
+                    ChannelStrip(motion: transition?.current ?? resting, pull: pull, holding: selection != nil,
+                                 slide: visibleSlide, width: panelWidth,
                                  streams: channels, active: router.stream, interactive: expanded,
                                  textHeight: textHeight, onCurrent: tapCurrent, onSelect: choose)
                 }
                 // 玻璃从中轴向两侧撑开，保持标题中心和旁边控件的位置。
                 .frame(width: panelWidth)
+                .contentShape(.rect)
+                .gesture(ChannelSelectionGesture(enabled: channels.count > 1) { state, point in
+                    track(state, at: point, width: panelWidth, channels: channels)
+                })
+                .sensoryFeedback(.selection, trigger: visibleSlide?.stream) { previous, next in
+                    previous != nil && next != nil
+                }
             }
         }
         .contentShape(.rect)
-        .highPriorityGesture(verticalDrag)
+        // 长按后整次触摸都用于滑选，指尖暂时离开选区也不能让反向拖动收起菜单。
+        .highPriorityGesture(verticalDrag, isEnabled: selection == nil)
         .background { Color.clear.sheet(isPresented: $picksCity) { CityPicker().preferredColorScheme(.dark) } }
         .sensoryFeedback(.selection, trigger: router.stream)
         .task(id: expanded) {
@@ -189,7 +203,10 @@ struct ChannelBar: View {
             resting = ChannelMotion(progress: target, reveal: target)
             transition = nil
         }
-        .onChange(of: expanded) { releasePull() }
+        .onChange(of: expanded) {
+            releasePull()
+            if !expanded { selection = nil }
+        }
         .onChange(of: dragging) { _, active in
             guard !active else { return }
             dragOrigin = 0
@@ -204,6 +221,7 @@ struct ChannelBar: View {
             resting = ChannelMotion()
             pull = 0
             dragOrigin = 0
+            selection = nil
             horizontalExpanded = false
             horizontalVisible = false
         }
@@ -270,6 +288,29 @@ struct ChannelBar: View {
 
     private func releasePull() {
         withAnimation(.easeOut(duration: 0.16)) { pull = 0 }
+    }
+
+    /// 只预览手指下的频道，松手后才切流。原地长按松手可继续点选。
+    private func track(_ state: UIGestureRecognizer.State, at point: CGPoint, width: CGFloat, channels: [Stream]) {
+        let target = ChannelSlide(at: point, width: width, channels: channels)
+        switch state {
+        case .began:
+            selection = ChannelSelection(slide: target, keepOpenOnRelease: !expanded && target?.stream == router.stream)
+            expanded = true
+        case .changed:
+            if target?.stream != router.stream { selection?.keepOpenOnRelease = false }
+            selection?.slide = target
+        case .ended:
+            guard let current = selection else { return }
+            selection = nil
+            guard readyToSelect else { return }
+            guard let target else { expanded = false; return }
+            if target.stream != router.stream || !current.keepOpenOnRelease { choose(target.stream) }
+        case .cancelled:
+            selection = nil
+            expanded = false
+        default: break
+        }
     }
 
     private func showHorizontal() {
@@ -380,9 +421,33 @@ private struct ChannelTitle: View {
     }
 }
 
+private struct ChannelSelection {
+    var slide: ChannelSlide?
+    var keepOpenOnRelease: Bool
+}
+
+/// 按展开后的行高计算手指所在的频道和玻璃拉伸幅度。
+private struct ChannelSlide {
+    let stream: Stream
+    let y: CGFloat
+    let stretch: CGFloat
+
+    init?(at point: CGPoint, width: CGFloat, channels: [Stream]) {
+        let height = CGFloat(channels.count) * channelRowHeight
+        guard !channels.isEmpty, (-14 ... width + 14).contains(point.x), (-8 ... height + 14).contains(point.y) else { return nil }
+        let half = channelRowHeight / 2
+        y = min(max(point.y, half), height - half)
+        let index = Int(y / channelRowHeight)
+        stream = channels[index]
+        stretch = abs(y - (CGFloat(index) * channelRowHeight + half)) / half
+    }
+}
+
 private struct ChannelStrip: View, Animatable {
     let motion: ChannelMotion
     var pull: CGFloat
+    let holding: Bool
+    let slide: ChannelSlide?
     let width: CGFloat
     let streams: [Stream]
     let active: Stream
@@ -413,6 +478,21 @@ private struct ChannelStrip: View, Animatable {
         let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
 
         ZStack(alignment: .top) {
+            ZStack {
+                if let slide {
+                    // 行间略微拉长，滑动时不加位置补间，避免玻璃追在手指后面。
+                    let distance = reduceMotion ? 0 : slide.stretch
+                    let lensHeight = 32 + distance * 5
+                    Capsule()
+                        .fill(.white.opacity(0.05))
+                        .frame(width: width + stretch - 8 - distance * 3, height: lensHeight)
+                        .glassEffect(.clear.tint(.white.opacity(0.07)), in: .capsule)
+                        .offset(y: slide.y - lensHeight / 2)
+                        .transition(reduceMotion ? .opacity : .scale(scale: 0.84).combined(with: .opacity))
+                }
+            }
+            .animation(slide == nil ? .easeOut(duration: 0.12) : .snappy(duration: 0.21, extraBounce: 0.05), value: slide != nil)
+            .allowsHitTesting(false)
             VStack(spacing: 0) {
                 Button(action: onCurrent) {
                     rowLabel(active, on: true)
@@ -438,6 +518,9 @@ private struct ChannelStrip: View, Animatable {
                     .transition(.identity)
                 }
             }
+            // 长按接管时取消按钮上待处理的轻点，避免松手又触发一次开合。
+            .id(holding)
+            .transition(.identity)
             .fixedSize(horizontal: false, vertical: true)
             .frame(width: width + stretch, alignment: .top)
             .mask(alignment: .top) { Rectangle().frame(height: lineY) }
@@ -455,10 +538,11 @@ private struct ChannelStrip: View, Animatable {
     }
 
     private func rowLabel(_ s: Stream, on: Bool) -> some View {
-        VStack(spacing: channelGap) {
+        let highlighted = slide.map { $0.stream == s } ?? on
+        return VStack(spacing: channelGap) {
             ChannelTitle(stream: s, selected: on)
                 .frame(height: textHeight)
-                .foregroundStyle(on ? .white : .white.opacity(0.73))
+                .foregroundStyle(highlighted ? .white : .white.opacity(0.73))
             Color.clear.frame(width: channelLine.width, height: channelLine.height)
         }
         .frame(maxWidth: .infinity)
