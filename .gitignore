@@ -6,3 +6,4 @@ xcuserdata/
 # xcodegen 生成的
 *.xcodeproj/
 Awe/Info.plist
+AweLiveActivity/Info.plist

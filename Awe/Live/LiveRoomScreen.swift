@@ -106,6 +106,7 @@ private struct LivePage: View {
     @State private var identity: LiveIdentity
     @State private var switching = false
     @State private var connectToken = 0
+    @State private var activityOwner = UUID()
     @State private var backgroundPaused = false
     @State private var interruptedPlayback = false
     @State private var wasBackgrounded = false
@@ -214,7 +215,12 @@ private struct LivePage: View {
             if phase == .background, !backgroundPlayback { return }
             await enter()
         }
-        .onDisappear { connectToken += 1; player.close(); chat.close() }
+        .onDisappear {
+            LiveActivityController.shared.end(ifOwner: activityOwner)
+            connectToken += 1
+            player.close()
+            chat.close()
+        }
         .onChange(of: client.generation) {
             guard isCurrent else { return }
             if identity == .account, client.session != .signedIn {
@@ -243,9 +249,12 @@ private struct LivePage: View {
                     } else {
                         player.setSuspended(false)
                     }
+                    if wasPaused || wasInterrupted { LiveActivityController.shared.update(isPaused: false) }
+                    if backgroundPlayback { presentBackgroundActivity() }
                 }
             case .background where backgroundPlayback:
                 beginBackgroundAudio()
+                presentBackgroundActivity()
             case .background: hasLeft = true; connectToken += 1; player.close(); chat.close()
             case .inactive where backgroundPlayback:
                 // 从后台回前台的过程中提前恢复；离开前台则立刻定格画面
@@ -257,6 +266,9 @@ private struct LivePage: View {
             default: player.setSuspended(true)
             }
         }
+        .onChange(of: chat.hasEnded) { _, ended in
+            if ended { LiveActivityController.shared.end(ifOwner: activityOwner) }
+        }
         .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.interruptionNotification)) { note in
             handleAudioInterruption(note)
         }
@@ -267,6 +279,7 @@ private struct LivePage: View {
             interruptedPlayback = false
             backgroundPaused = true
             player.setSuspended(true)
+            if backgroundPlayback { LiveActivityController.shared.update(isPaused: true) }
         }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.willResignActiveNotification)) { _ in
             guard isCurrent, backgroundPlayback else { return }
@@ -292,6 +305,8 @@ private struct LivePage: View {
         backgroundPaused = false
         interruptedPlayback = false
         player.resumeForeground()
+        if wasPaused || wasInterrupted { LiveActivityController.shared.update(isPaused: false) }
+        presentBackgroundActivity()
     }
 
     /// 电话/其他音频占用时先停住，结束后按系统建议自动恢复
@@ -302,6 +317,7 @@ private struct LivePage: View {
             guard !backgroundPaused else { return }
             interruptedPlayback = true
             player.setSuspended(true)
+            if backgroundPlayback { LiveActivityController.shared.update(isPaused: true) }
         } else if type == .ended {
             let options = AVAudioSession.InterruptionOptions(rawValue: info[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0)
             guard interruptedPlayback else { return }
@@ -309,8 +325,10 @@ private struct LivePage: View {
             if options.contains(.shouldResume) {
                 backgroundPaused = false
                 player.resumeFromBackground()
+                if backgroundPlayback { LiveActivityController.shared.update(isPaused: false) }
             } else {
                 backgroundPaused = true
+                if backgroundPlayback { LiveActivityController.shared.update(isPaused: true) }
             }
         }
     }
@@ -339,6 +357,7 @@ private struct LivePage: View {
         guard token == connectToken, isCurrent, !Task.isCancelled else { return }
         await player.open(room, identity: next)
         guard token == connectToken, isCurrent, !Task.isCancelled else { return }
+        if backgroundPlayback { presentBackgroundActivity() }
         await refreshFollow()
     }
 
@@ -364,6 +383,7 @@ private struct LivePage: View {
         guard token == connectToken, isCurrent else { return }
         await player.open(room, identity: target)
         guard token == connectToken, isCurrent else { return }
+        if backgroundPlayback { presentBackgroundActivity() }
         await refreshFollow()
         if let e = player.error { router.say("切换身份失败：\(e)") }
     }
@@ -379,6 +399,28 @@ private struct LivePage: View {
         Task { await switchIdentity(to: target) }
     }
 
+    /// 退到后台继续播放时亮起灵动岛和锁屏卡片
+    private func presentBackgroundActivity() {
+        guard backgroundPlayback, isCurrent, player.error == nil, !chat.hasEnded else { return }
+        LiveActivityController.shared.present(owner: activityOwner, room: room, isPaused: backgroundPaused, onToggle: {
+            if backgroundPaused {
+                backgroundPaused = false
+                interruptedPlayback = false
+                player.resumeFromBackground()
+            } else {
+                backgroundPaused = true
+                player.setSuspended(true)
+            }
+            LiveActivityController.shared.update(isPaused: backgroundPaused)
+        }, onClose: {
+            LiveActivityController.shared.end()
+            connectToken += 1
+            player.close()
+            chat.close()
+            router.back()
+        })
+    }
+
     // MARK: 画面
 
     private var picture: some View {
@@ -389,7 +431,12 @@ private struct LivePage: View {
                 ContentUnavailableView("直播已结束", systemImage: "play.slash")
             } else if let e = player.error {
                 ContentUnavailableView { Label("无法播放", systemImage: "play.slash") } description: { Text(e) } actions: {
-                    Button("重试") { Task { await player.open(room, identity: identity) } }.buttonStyle(.glass)
+                    Button("重试") {
+                        Task {
+                            await player.open(room, identity: identity)
+                            if backgroundPlayback { presentBackgroundActivity() }
+                        }
+                    }.buttonStyle(.glass)
                 }
             } else if player.isWaiting { ProgressView().controlSize(.large) }
             if flies, !isClear { FlyingChat(chat: chat, topInset: 64, right: 0) }
@@ -408,6 +455,7 @@ private struct LivePage: View {
                 Spacer(minLength: 0)
                 audience
                 Button("关闭", systemImage: "xmark") {
+                    LiveActivityController.shared.end(ifOwner: activityOwner)
                     connectToken += 1
                     player.close()
                     chat.close()
@@ -541,7 +589,13 @@ private struct LivePage: View {
             Menu("更多", systemImage: "ellipsis") {
                 Button("清屏", systemImage: "rectangle") { withAnimation(.smooth(duration: 0.25)) { isClear = true } }
                 Toggle("飞行弹幕", systemImage: "text.line.first.and.arrowtriangle.forward", isOn: $flies)
-                Button("重新连接", systemImage: "arrow.clockwise") { player.close(); Task { await player.open(room, identity: identity) } }
+                Button("重新连接", systemImage: "arrow.clockwise") {
+                    player.close()
+                    Task {
+                        await player.open(room, identity: identity)
+                        if backgroundPlayback { presentBackgroundActivity() }
+                    }
+                }
             }
             .modifier(Round())
         }
