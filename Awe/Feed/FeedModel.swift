@@ -13,7 +13,9 @@ final class FeedModel: Hashable {
 
     private(set) var posts: [Post]
     private(set) var phase: Phase
-    private(set) var index = 0
+    private(set) var index = 0 {
+        didSet { if oldValue != index { commentCache = nil } }
+    }
     var current: Post? { posts.indices.contains(index) ? posts[index] : nil }
 
     @ObservationIgnored let pool = PlayerPool()
@@ -27,6 +29,8 @@ final class FeedModel: Hashable {
     @ObservationIgnored private var resumes = false
     /// 界面要刷新列表时调用（重新拉取 / 插入 / 删除）
     @ObservationIgnored var onChange: ((_ reset: Bool) -> Void)?
+    /// 当前视频的评论区（含滚动位置）。面板关掉也留着，刷到下一条时释放
+    @ObservationIgnored private var commentCache: CommentsModel?
 
     /// 宽屏上打开就带着正文和评论，看图文笔记用
     @ObservationIgnored var opensDetail = false
@@ -118,6 +122,13 @@ final class FeedModel: Hashable {
         }
     }
 
+    func comments(for post: Post) -> CommentsModel {
+        if let commentCache, commentCache.post.id == post.id { return commentCache }
+        let model = CommentsModel(post)
+        commentCache = model
+        return model
+    }
+
     func loadIfNeeded() async { if posts.isEmpty, phase != .needsLogin { await reload() } }
 
     func reload() async {
@@ -135,6 +146,7 @@ final class FeedModel: Hashable {
             hasMore = r.1 != nil
             index = 0
             phase = posts.isEmpty ? .empty : .ready
+            commentCache = nil
             onChange?(true)
         } catch is CancellationError {
         } catch AweError.needsLogin { phase = .needsLogin }
@@ -157,6 +169,7 @@ final class FeedModel: Hashable {
 
     func reset() {
         pool.stop()
+        commentCache = nil
         posts = []
         cursor = nil
         hasMore = true
@@ -166,7 +179,9 @@ final class FeedModel: Hashable {
     }
 
     /// 从墙上点开某一条
-    func start(at i: Int) { if posts.indices.contains(i) { index = i } }
+    func start(at i: Int) {
+        if posts.indices.contains(i) { index = i }
+    }
 
     func loadMore() async {
         guard !loading, hasMore else { return }
@@ -218,6 +233,7 @@ final class FeedModel: Hashable {
         guard let i = posts.firstIndex(of: post) else { return }
         posts.remove(at: i)
         if index >= posts.count { index = max(posts.count - 1, 0) }
+        if commentCache?.post.id != current?.id { commentCache = nil }
         onChange?(false)
     }
 }

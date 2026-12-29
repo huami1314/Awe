@@ -282,6 +282,7 @@ struct WatchScreen: View {
             .sheet(isPresented: Binding(get: { showsPanel && !isWide && fold == nil }, set: { if !$0 { showsPanel = false } })) {
                 if let post = model.current {
                     PostPanel(post: post, model: model) { showsPanel = false }
+                        .id(post.id)
                         // 面板上沿的位置：图集的进度条贴着它
                         .onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).minY - $0.safeAreaInsets.top } action: { top in
                             if showsPanel, !isClosing { sheetHeight = max(full - top, 0) }
@@ -389,6 +390,7 @@ struct WatchScreen: View {
             if isOpen {
                 // 一开始就按最终大小排好，长的过程里不重排
                 PostPanel(post: post, model: model, isDocked: true) { withAnimation(.smooth(duration: 0.4)) { showsPanel = false } }
+                    .id(post.id)
                     .frame(width: Self.sideWidth, height: height)
                     .transition(.opacity)
             } else {
@@ -407,6 +409,7 @@ struct WatchScreen: View {
         VStack(spacing: 0) {
             if holdsControls { controls(post).padding(.horizontal, 16).padding(.top, 14) }
             PostPanel(post: post, model: model, isDocked: true, bottomGap: bottom) {}
+                .id(post.id)
         }
         .padding(.trailing, trailing)
         .frame(width: area.width, height: area.height)
