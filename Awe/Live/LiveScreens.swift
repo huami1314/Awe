@@ -33,7 +33,11 @@ struct LiveGrid: View {
                 } else { ProgressView().controlSize(.large) }
             }
         }
-        .task(id: isFront) { if isFront, rooms.isEmpty { await load(reset: true) } }
+        .task(id: isFront) {
+            guard isFront else { return }
+            client.warmUpLiveEntry()
+            if rooms.isEmpty { await load(reset: true) }
+        }
     }
 
     private func card(_ r: LiveRoom) -> some View {

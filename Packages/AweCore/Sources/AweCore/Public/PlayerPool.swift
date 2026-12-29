@@ -87,16 +87,42 @@ public final class PlayerPool {
     @ObservationIgnored private var stalled: Task<Void, Never>?
     /// 流里的直播：同时只连当前这一间
     @ObservationIgnored private lazy var live = LivePlayer()
+    @ObservationIgnored private var liveHandedOff = false
     @ObservationIgnored private var tuning: Task<Void, Never>?
     private func tune(_ room: LiveRoom?) {
         tuning?.cancel()
         tuning = nil
-        guard let room else { live.close(); return }
+        guard let room else {
+            if !liveHandedOff { live.close() }
+            return
+        }
+        if live.isActive(for: room.id) { return }
         tuning = Task { [weak self] in
             // 只是划过去的不连
             try? await Task.sleep(for: .milliseconds(250))
-            if !Task.isCancelled, let self, !self.suspended { await self.live.open(room) }
+            if !Task.isCancelled, let self, !self.suspended {
+                await self.live.open(room)
+            }
         }
+    }
+
+    /// 直播间从视频流里的直播卡片打开时，把正在预览的同一路播放器交出去，
+    /// 不重新解析、不重建画面。返回 nil 表示预览还没开始或不是这间。
+    public func handOffLivePreview(for room: LiveRoom) -> LivePlayer? {
+        guard let id = currentID, let post = posts[id], post.live?.id == room.id else { return nil }
+        liveHandedOff = true
+        if live.isActive(for: room.id) { return live }
+        tuning?.cancel()
+        tuning = nil
+        Task { [weak self] in
+            guard let self else { return }
+            await self.live.open(room)
+        }
+        return live
+    }
+
+    public func finishLivePreviewHandoff() {
+        liveHandedOff = false
     }
     @ObservationIgnored private var userPaused = false
     /// 界面不在前面（进了别的页、切到后台）
@@ -624,6 +650,7 @@ public final class PlayerPool {
     }
 
     private func suspensionChanged() {
+        if liveHandedOff { return }
         let on = suspended
         if let id = currentID, let room = posts[id]?.live { tune(on ? nil : room); return }
         if clock.pageCount > 0, on || !userPaused { slides.run(!on) }

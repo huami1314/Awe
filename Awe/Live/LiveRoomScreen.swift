@@ -18,12 +18,16 @@ struct LiveRoomScreen: View {
     @State private var isTurning = false
     @State private var writes = false
     @State private var isLoading = false
+    private let initialRoomID: String
+    private let sharedPlayer: LivePlayer?
 
     init(room: LiveRoom) {
         let all = LiveLineup.rooms
         _rooms = State(initialValue: all.contains { $0.id == room.id } ? all : [room])
         _current = State(initialValue: room.id)
         _position = State(initialValue: ScrollPosition(id: room.id))
+        initialRoomID = room.id
+        sharedPlayer = LivePreviewHandoff.shared.player(for: room.id)
     }
 
     var body: some View {
@@ -34,7 +38,8 @@ struct LiveRoomScreen: View {
                 LazyVStack(spacing: 0) {
                     ForEach(rooms) { r in
                         LivePage(room: r, isCurrent: r.id == current, box: box, safe: safe, fold: geo.fold, writes: $writes,
-                                 defaultIdentity: LiveGuest.shared.defaultIdentity(session: client.session))
+                                 defaultIdentity: LiveGuest.shared.defaultIdentity(session: client.session),
+                                 sharedPlayer: r.id == initialRoomID ? sharedPlayer : nil)
                             .frame(width: box.width, height: box.height)
                             .clipped()
                     }
@@ -60,7 +65,11 @@ struct LiveRoomScreen: View {
         .toolbarVisibility(.hidden, for: .navigationBar)
         .navigationBarBackButtonHidden()
         .statusBarHidden()
-        .task(id: current) { await more() }
+        .task(id: current) {
+            if sharedPlayer == nil { client.warmUpLiveEntry() }
+            await more()
+        }
+        .onDisappear { LivePreviewHandoff.shared.finish() }
     }
 
     private func keyboard(_ e: EdgeInsets) -> EdgeInsets {
@@ -90,6 +99,7 @@ private struct LivePage: View {
     let safe: EdgeInsets
     let fold: Fold?
     @Binding var writes: Bool
+    let sharedPlayer: LivePlayer?
 
     @Environment(AweClient.self) private var client
     @Environment(Router.self) private var router
@@ -109,15 +119,20 @@ private struct LivePage: View {
     @State private var backgroundPaused = false
     @State private var interruptedPlayback = false
     @State private var wasBackgrounded = false
+    @State private var uiShown = false
+    private let isSharedPlayer: Bool
 
-    init(room: LiveRoom, isCurrent: Bool, box: CGSize, safe: EdgeInsets, fold: Fold?, writes: Binding<Bool>, defaultIdentity: LiveIdentity) {
+    init(room: LiveRoom, isCurrent: Bool, box: CGSize, safe: EdgeInsets, fold: Fold?, writes: Binding<Bool>, defaultIdentity: LiveIdentity, sharedPlayer: LivePlayer?) {
         self.room = room
         self.isCurrent = isCurrent
         self.box = box
         self.safe = safe
         self.fold = fold
+        self.sharedPlayer = sharedPlayer
+        self.isSharedPlayer = sharedPlayer != nil
         self._writes = writes
         self._identity = State(initialValue: defaultIdentity)
+        self._player = State(initialValue: sharedPlayer ?? LivePlayer())
     }
 
     /// 画面和各块内容放哪儿
@@ -195,12 +210,17 @@ private struct LivePage: View {
                         actions.frame(width: p.edge, height: p.talk.maxY, alignment: .bottomTrailing).allowsHitTesting(!writes).opacity(writes ? 0 : 1)
                     }
                 }
+                .opacity(uiShown ? 1 : 0)
                 .transition(.opacity)
             }
         }
         .frame(width: box.width, height: box.height, alignment: .topLeading)
         .coordinateSpace(.named("live"))
         .animation(.smooth(duration: 0.3), value: player.size)
+        .onAppear {
+            guard !uiShown else { return }
+            withAnimation(.easeOut(duration: 0.26)) { uiShown = true }
+        }
         // 连着翻过去的不连，停下来再开
         .task(id: isCurrent) {
             guard isCurrent else {
@@ -208,13 +228,17 @@ private struct LivePage: View {
                 player.close(); chat.close(); isFollowed = nil
                 return
             }
-            try? await Task.sleep(for: .milliseconds(200))
+            try? await Task.sleep(for: .milliseconds(120))
             guard !Task.isCancelled, isCurrent else { return }
             // 没开后台播放时，退到后台就不在后台偷偷连流
             if phase == .background, !backgroundPlayback { return }
             await enter()
         }
-        .onDisappear { connectToken += 1; player.close(); chat.close() }
+        .onDisappear {
+            connectToken += 1
+            if !isSharedPlayer { player.close() }
+            chat.close()
+        }
         .onChange(of: client.generation) {
             guard isCurrent else { return }
             if identity == .account, client.session != .signedIn {
@@ -335,10 +359,15 @@ private struct LivePage: View {
         connectToken += 1
         let token = connectToken
         isFollowed = nil
-        await chat.open(room, identity: next)
-        guard token == connectToken, isCurrent, !Task.isCancelled else { return }
-        await player.open(room, identity: next)
-        guard token == connectToken, isCurrent, !Task.isCancelled else { return }
+        // 弹幕和聊天不挡画面；从预览交接过来的直播流直接继续用
+        let chatTask = Task { await chat.open(room, identity: next) }
+        if !(isSharedPlayer && player.isActive(for: room.id)) {
+            await player.open(room, identity: next)
+        }
+        guard token == connectToken, isCurrent, !Task.isCancelled else {
+            chatTask.cancel()
+            return
+        }
         await refreshFollow()
     }
 
@@ -360,9 +389,9 @@ private struct LivePage: View {
         isFollowed = nil
         if writes { writes = false }
         identity = target
+        async let stream: Void = player.open(room, identity: target)
         await chat.open(room, identity: target)
-        guard token == connectToken, isCurrent else { return }
-        await player.open(room, identity: target)
+        await stream
         guard token == connectToken, isCurrent else { return }
         await refreshFollow()
         if let e = player.error { router.say("切换身份失败：\(e)") }

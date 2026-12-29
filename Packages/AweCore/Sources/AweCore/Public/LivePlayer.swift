@@ -10,6 +10,8 @@ public final class LivePlayer {
     public private(set) var error: String?
     /// 画面的真实尺寸，出第一帧之前是空的
     public private(set) var size: CGSize?
+    /// 当前打开的房间，切房间、关闭时更新；供预览流移交给直播间判断
+    public private(set) var roomID: String?
     @ObservationIgnored private let engine = DYLiveFLV()
     /// 每次 open/close 递增；resolve 期间被 close 或新 open 取代时不再启动引擎
     @ObservationIgnored private var generation = 0
@@ -26,6 +28,7 @@ public final class LivePlayer {
     public func open(_ room: LiveRoom, identity: LiveIdentity = .account) async {
         generation += 1
         let token = generation
+        roomID = room.id
         error = nil
         isWaiting = true
         do {
@@ -61,9 +64,14 @@ public final class LivePlayer {
     }
     public func close() {
         generation += 1
+        roomID = nil
         engine.close()
         size = nil
         isWaiting = true
         error = nil
+    }
+
+    public func isActive(for roomID: String) -> Bool {
+        self.roomID == roomID && error == nil
     }
 }

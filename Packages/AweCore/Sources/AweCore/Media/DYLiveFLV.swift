@@ -60,7 +60,7 @@ final class DYLiveFLV: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     #endif
 
     /// 攒够这么多秒再开播 / 落后超过这么多就稍微加速追上
-    private static let startBuffer = 0.8, maxLag = 4.0
+    private static let startBuffer = 0.5, maxLag = 4.0
 
     override init() {
         video = layer.sampleBufferRenderer

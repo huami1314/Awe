@@ -491,7 +491,14 @@ struct WatchScreen: View {
 
     private func opened(_ post: Post) {
         isClosing = false
-        if let room = post.live { router.open(.live(room, "panel", glass)) } else { withAnimation(.smooth(duration: 0.4)) { showsPanel = true } }
+        if post.live != nil { openLive(post) } else { withAnimation(.smooth(duration: 0.4)) { showsPanel = true } }
+    }
+
+    /// 从视频流里的直播卡片进直播间：预览流直接交接过去，画面不重拉
+    private func openLive(_ post: Post) {
+        guard let room = post.live else { return }
+        _ = LivePreviewHandoff.shared.prepare(room: room, pool: model.pool)
+        router.open(.live(room, "panel", glass))
     }
 
     /// 面板收起来，玻璃条变成输入框
@@ -508,7 +515,7 @@ struct WatchScreen: View {
         if isClean { return false }
         if writes { withAnimation(.smooth(duration: 0.3)) { writes = false }; return true }
         if showsPanel { withAnimation(.smooth(duration: 0.4)) { showsPanel = false }; return true }
-        if let room = post.live { router.open(.live(room, "panel", glass)); return true }
+        if post.live != nil { openLive(post); return true }
         if captionHit.contains(point) { withAnimation(.smooth(duration: 0.3)) { readsAll.toggle() }; return true }
         return false
     }

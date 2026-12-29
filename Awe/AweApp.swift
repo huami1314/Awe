@@ -201,7 +201,12 @@ struct RootView: View {
         case .watch(let model, let from):
             WatchScreen(model: model, isFront: router.path.last == route)
                 .navigationTransition(.zoom(sourceID: model.current?.id ?? "", in: from))
-        case .live(let room, let id, let from): LiveRoomScreen(room: room).navigationTransition(.zoom(sourceID: id, in: from))
+        case .live(let room, let id, let from):
+            if #available(iOS 27.0, *) {
+                LiveRoomScreen(room: room).navigationTransition(.crossFade)
+            } else {
+                LiveRoomScreen(room: room).navigationTransition(.zoom(sourceID: id, in: from))
+            }
         case .listen(let l): ListenScreen(listener: l, isFront: router.path.last == route)
         case .post(let id): SinglePostScreen(id: id, isFront: router.path.last == route)
         case .author(let a): AuthorScreen(author: a).page()

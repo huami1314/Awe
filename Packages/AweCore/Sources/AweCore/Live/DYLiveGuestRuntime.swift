@@ -19,6 +19,9 @@ final class DYLiveGuestRuntime {
     private var wiping: Task<Void, Never>?
     private var bridge: DouyinBridge?
     private var generation = 0
+    private var preparedGen = -1
+    private var resolvedRooms: [String: (room: LiveRoom, at: Date)] = [:]
+    private let roomTTL: TimeInterval = 120
 
     private init() {
         store = WKWebsiteDataStore.nonPersistent()
@@ -26,6 +29,8 @@ final class DYLiveGuestRuntime {
 
     func identityChanged(resetStore: Bool = false) {
         generation += 1
+        preparedGen = -1
+        resolvedRooms.removeAll()
         bridge?.disposePage()
         bridge = nil
         if resetStore {
@@ -40,6 +45,7 @@ final class DYLiveGuestRuntime {
     /// 确保独立游客仓里已经有可用的游客身份（设置里保存的，或未登录时自动登记的身份）
     func prepare() async {
         while true {
+            if preparedGen == generation, wiping == nil { return }
             if let task = wiping {
                 let gen = generation
                 await task.value
@@ -51,7 +57,10 @@ final class DYLiveGuestRuntime {
                 let taskGen = preparingGen
                 await task.value
                 if preparingGen == taskGen { preparing = nil }
-                if taskGen == gen, gen == generation { return }
+                if taskGen == gen, gen == generation {
+                    preparedGen = gen
+                    return
+                }
                 continue
             }
             let task = Task { [weak self] in
@@ -63,6 +72,7 @@ final class DYLiveGuestRuntime {
             await task.value
             if gen == generation, preparingGen == gen {
                 preparing = nil
+                preparedGen = gen
                 return
             }
             if preparingGen == gen { preparing = nil }
@@ -71,23 +81,31 @@ final class DYLiveGuestRuntime {
 
     /// 游客身份解析直播间：使用游客数据仓里的隐藏 live.douyin.com 网页签名
     func resolve(webRid: String) async -> LiveRoom? {
-        await prepare()
-        let bridge: DouyinBridge
-        if let current = self.bridge {
-            bridge = current
-        } else {
-            let created = DouyinBridge(startURL: URL(string: "https://live.douyin.com/")!,
-                                       dataStore: store, loginHelpers: false, guestOnly: true)
-            self.bridge = created
-            bridge = created
-        }
+        if let hit = resolvedRooms[webRid], Date.now.timeIntervalSince(hit.at) < roomTTL { return hit.room }
+        await warmUp()
+        guard let bridge else { return nil }
         let r = await bridge.fetchRoomDetail(webRid: webRid)
         guard let first = r.items.first else {
             DYLiveModel.log("DDGUESTLIVE resolve outcome=\(r.kind.rawValue)")
             return nil
         }
+        let room = LiveRoom(first)
+        resolvedRooms[webRid] = (room, .now)
         DYLiveModel.log("DDGUESTLIVE resolve outcome=rooms")
-        return LiveRoom(first)
+        return room
+    }
+
+    /// 进入直播页面前先让游客签名页在后台开始加载，点进房间时不用再等网页起来
+    func warmUp() async {
+        await prepare()
+        if let bridge {
+            _ = bridge.web
+            return
+        }
+        let created = DouyinBridge(startURL: URL(string: "https://live.douyin.com/")!,
+                                   dataStore: store, loginHelpers: false, guestOnly: true)
+        bridge = created
+        _ = created.web
     }
 
     private func wipeStore(gen: Int) async {
