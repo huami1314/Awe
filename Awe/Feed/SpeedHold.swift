@@ -71,7 +71,7 @@ struct SpeedHold: UIGestureRecognizerRepresentable {
             }
         case .ended, .cancelled, .failed:
             switch c.mode {
-            case .wheel: wheel.ended()
+            case .wheel: wheel.ended(g.state == .ended)
             case .speed:
                 if g.state == .ended, locks, let b = pool.boost { pool.rate = b }
                 pool.boost = nil
@@ -89,7 +89,7 @@ struct SpeedHold: UIGestureRecognizerRepresentable {
 struct WheelHold {
     var began: (CGPoint) -> Void = { _ in }
     var moved: (CGPoint) -> Void = { _ in }
-    var ended: () -> Void = {}
+    var ended: (_ committed: Bool) -> Void = { _ in }
 }
 
 extension Float {

@@ -21,7 +21,7 @@ final class FeedModel: Hashable {
     @ObservationIgnored private var cursor: String?
     private(set) var hasMore = true
     @ObservationIgnored private var loading = false
-    /// 换账号时加一，之前发出去的请求回来就不要了
+    /// 换账号或城市后，旧请求不能写回数据或释放新请求的加载锁。
     @ObservationIgnored private var epoch = 0
     /// 没看完的留到下次启动接着看
     @ObservationIgnored private var resumes = false
@@ -122,11 +122,13 @@ final class FeedModel: Hashable {
 
     func reload() async {
         guard !loading else { return }
+        let mine = epoch
         loading = true
-        defer { loading = false }
+        defer { if mine == epoch { loading = false } }
         if posts.isEmpty { phase = .loading }
         do {
             let r = try await fetch(nil)
+            guard mine == epoch else { return }
             pool.stop()
             // 同一批里也会有重复的
             var seen = Set<String>()
@@ -137,15 +139,21 @@ final class FeedModel: Hashable {
             phase = posts.isEmpty ? .empty : .ready
             onChange?(true)
         } catch is CancellationError {
-        } catch AweError.needsLogin { phase = .needsLogin }
-        catch { if posts.isEmpty { phase = .failed(error.localizedDescription) } }
+        } catch {
+            guard mine == epoch else { return }
+            if case AweError.needsLogin = error { phase = .needsLogin }
+            else if posts.isEmpty { phase = .failed(error.localizedDescription) }
+        }
     }
 
     /// 换了账号：正在看的这条照常放，后面的换成新账号的推荐
     func renew() async {
-        guard !posts.isEmpty else { await reload(); return }
         epoch += 1
+        loading = false
+        guard !posts.isEmpty else { await reload(); return }
         let mine = epoch
+        loading = true
+        defer { if mine == epoch { loading = false } }
         guard let r = try? await fetch(nil), mine == epoch else { return }
         let kept = posts.prefix(index + 1)
         var seen = Set(kept.map(\.id))
@@ -156,6 +164,8 @@ final class FeedModel: Hashable {
     }
 
     func reset() {
+        epoch += 1
+        loading = false
         pool.stop()
         posts = []
         cursor = nil
@@ -171,8 +181,8 @@ final class FeedModel: Hashable {
     func loadMore() async {
         guard !loading, hasMore else { return }
         loading = true
-        defer { loading = false }
         let mine = epoch
+        defer { if mine == epoch { loading = false } }
         guard let r = try? await fetch(cursor), mine == epoch else { return }
         var seen = Set(posts.map(\.id))
         posts += r.0.filter { seen.insert($0.id).inserted }
