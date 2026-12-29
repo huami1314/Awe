@@ -2,6 +2,7 @@
 import AVFoundation
 import AweCore
 import SwiftUI
+import UIKit
 
 /// 上下滑能翻到的那些直播间，从哪面墙进来就是哪面墙的顺序
 @MainActor
@@ -105,6 +106,9 @@ private struct LivePage: View {
     @State private var identity: LiveIdentity
     @State private var switching = false
     @State private var connectToken = 0
+    @State private var backgroundPaused = false
+    @State private var interruptedPlayback = false
+    @State private var wasBackgrounded = false
 
     init(room: LiveRoom, isCurrent: Bool, box: CGSize, safe: EdgeInsets, fold: Fold?, writes: Binding<Bool>, defaultIdentity: LiveIdentity) {
         self.room = room
@@ -226,11 +230,87 @@ private struct LivePage: View {
             guard isCurrent else { return }
             switch new {
             case .active where hasLeft: hasLeft = false; Task { await connect(identity) }
-            case .active: player.setSuspended(false)
-            case .background where backgroundPlayback: break
+            case .active:
+                if backgroundPlayback, wasBackgrounded {
+                    resumeFromBackgroundIfNeeded()
+                } else {
+                    let wasPaused = backgroundPaused
+                    let wasInterrupted = interruptedPlayback
+                    backgroundPaused = false
+                    interruptedPlayback = false
+                    if backgroundPlayback, wasPaused || wasInterrupted {
+                        player.resumeFromBackground()
+                    } else {
+                        player.setSuspended(false)
+                    }
+                }
+            case .background where backgroundPlayback:
+                beginBackgroundAudio()
             case .background: hasLeft = true; connectToken += 1; player.close(); chat.close()
-            case .inactive where backgroundPlayback: break
+            case .inactive where backgroundPlayback:
+                // 从后台回前台的过程中提前恢复；离开前台则立刻定格画面
+                if old == .background {
+                    resumeFromBackgroundIfNeeded()
+                } else {
+                    beginBackgroundAudio()
+                }
             default: player.setSuspended(true)
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.interruptionNotification)) { note in
+            handleAudioInterruption(note)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.routeChangeNotification)) { note in
+            guard isCurrent else { return }
+            guard note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt == AVAudioSession.RouteChangeReason.oldDeviceUnavailable.rawValue else { return }
+            guard !backgroundPaused else { return }
+            interruptedPlayback = false
+            backgroundPaused = true
+            player.setSuspended(true)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.willResignActiveNotification)) { _ in
+            guard isCurrent, backgroundPlayback else { return }
+            beginBackgroundAudio()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.willEnterForegroundNotification)) { _ in
+            guard isCurrent, backgroundPlayback else { return }
+            resumeFromBackgroundIfNeeded()
+        }
+    }
+
+    private func beginBackgroundAudio() {
+        guard backgroundPlayback else { return }
+        wasBackgrounded = true
+        player.enterBackgroundAudio()
+    }
+
+    private func resumeFromBackgroundIfNeeded() {
+        guard backgroundPlayback, wasBackgrounded else { return }
+        wasBackgrounded = false
+        let wasPaused = backgroundPaused
+        let wasInterrupted = interruptedPlayback
+        backgroundPaused = false
+        interruptedPlayback = false
+        player.resumeForeground()
+    }
+
+    /// 电话/其他音频占用时先停住，结束后按系统建议自动恢复
+    private func handleAudioInterruption(_ note: Notification) {
+        guard isCurrent, let info = note.userInfo, let raw = info[AVAudioSessionInterruptionTypeKey] as? UInt else { return }
+        let type = AVAudioSession.InterruptionType(rawValue: raw)
+        if type == .began {
+            guard !backgroundPaused else { return }
+            interruptedPlayback = true
+            player.setSuspended(true)
+        } else if type == .ended {
+            let options = AVAudioSession.InterruptionOptions(rawValue: info[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0)
+            guard interruptedPlayback else { return }
+            interruptedPlayback = false
+            if options.contains(.shouldResume) {
+                backgroundPaused = false
+                player.resumeFromBackground()
+            } else {
+                backgroundPaused = true
             }
         }
     }

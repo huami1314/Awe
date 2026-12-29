@@ -45,6 +45,20 @@ public final class LivePlayer {
 
     /// 暂时停住，恢复时直接跳到最新的画面
     public func setSuspended(_ on: Bool) { engine.hold(on) }
+    /// 回到前台或音频打断结束后恢复：重新打开音频会话，必要时刷新画面缓冲
+    public func resumeFromBackground() {
+        AudioSession.reactivate()
+        engine.resumeAfterBackground()
+    }
+    /// 退到后台继续听声音：暂停视频解码
+    public func enterBackgroundAudio() {
+        engine.setBackgroundAudioOnly(true)
+    }
+    /// 回到前台：恢复画面，不盲目重连；只有被挂起较久或画面接不上时才重新拉流
+    public func resumeForeground() {
+        AudioSession.reactivate()
+        engine.resumeForeground()
+    }
     public func close() {
         generation += 1
         engine.close()
