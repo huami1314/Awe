@@ -2,12 +2,56 @@
 import AweCore
 import SwiftUI
 
+/// 每个账号的每一栏只创建一个分页对象。首屏和预取共用任务。
+@MainActor final class LibraryStore {
+    private var generation = -1
+    private var lists: [Library: Paged<Post>] = [:]
+    private var tasks: [Library: Task<Void, Never>] = [:]
+    private var dates: [Library: Date] = [:]
+
+    func clear() {
+        let next = AweClient.shared.generation
+        guard generation != next else { return }
+        generation = next
+        tasks.values.forEach { $0.cancel() }
+        tasks.removeAll()
+        lists.removeAll()
+        dates.removeAll()
+    }
+
+    func list(_ kind: Library) -> Paged<Post> {
+        clear()
+        if let list = lists[kind] { return list }
+        let page = Paged<Post> { try await AweClient.shared.library(kind, $0) }
+        lists[kind] = page
+        return page
+    }
+
+    func update(_ kind: Library, force: Bool = false) async {
+        let page = list(kind)
+        if let task = tasks[kind] { return await task.value }
+        if !force, page.error == nil, let date = dates[kind],
+           Date.now.timeIntervalSince(date) < (page.items.isEmpty ? 10 : 45) { return }
+        let started = generation
+        let task = Task { @MainActor in
+            guard !Task.isCancelled, started == AweClient.shared.generation else { return }
+            if page.items.isEmpty { await page.reload() }
+            else { await page.refresh(allowEmpty: true) }
+        }
+        tasks[kind] = task
+        await task.value
+        guard started == generation else { return }
+        tasks[kind] = nil
+        if page.hasLoaded && page.error == nil { dates[kind] = .now }
+    }
+}
+
 /// 我
 struct MeScreen: View {
     @Environment(AweClient.self) private var client
     @Environment(Router.self) private var router
     @State private var kind: Library = .posts
-    @State private var lists: [Library: Paged<Post>] = [:]
+    @State private var profileAttempted = false
     @State private var resume = GridResume()
 
     var body: some View {
@@ -30,27 +74,46 @@ struct MeScreen: View {
                 Button("消息", systemImage: "bubble") { router.open(.messages) }.badge(router.allUnread)
             }
         }
-        .onChange(of: client.generation) { lists = [:] }
+        .onChange(of: client.generation) { profileAttempted = false }
     }
 
     private var content: some View {
         ScrollView {
             VStack(spacing: 0) {
-                if let me = client.me { ProfileHeader(profile: me) { settings } } else { ProgressView().padding(60) }
+                if let me = client.me { ProfileHeader(profile: me) { settings } }
+                else if profileAttempted {
+                    HStack {
+                        Button("重新加载资料") { Task { await client.loadMe() } }
+                        Spacer()
+                        settings
+                    }.padding()
+                } else { ProgressView().padding(36) }
                 Picker("分类", selection: $kind) { ForEach(Library.allCases, id: \.self) { Text($0.title).tag($0) } }
                     .pickerStyle(.segmented)
                     .padding(.horizontal, 16).padding(.vertical, 12)
-                PostGrid(list: list(kind), name: kind.title, resume: resume).id(kind)
+                PostGrid(list: router.libraryStore.list(kind), name: kind.title, resume: resume).id(kind)
             }
         }
         .watchedJump(resume)
         .refreshable {
-            await client.loadMe()
-            await list(kind).reload()
+            async let profile: Void = client.loadMe()
+            await router.libraryStore.update(kind, force: true)
+            await profile
         }
-        .task(id: kind) { if !list(kind).hasLoaded { await list(kind).loadMore() } }
-        // 启动时没拿到资料的话，进来再拿一次，不然一直转圈
-        .task { if client.me == nil { await client.loadMe() } }
+        .task(id: "\(client.generation)-\(kind.rawValue)") {
+            let selected = kind, generation = client.generation
+            client.warmUp()
+            await router.libraryStore.update(selected)
+            for next in Library.allCases where next != selected {
+                guard !Task.isCancelled, generation == client.generation else { return }
+                if !router.libraryStore.list(next).hasLoaded { await router.libraryStore.update(next) }
+            }
+        }
+        .task(id: client.generation) {
+            let generation = client.generation
+            if client.me == nil { await client.loadMe() }
+            if !Task.isCancelled && generation == client.generation { profileAttempted = true }
+        }
     }
 
     /// 放在页面里：Duo 外屏右边那一栏放不下几个按钮
@@ -59,12 +122,6 @@ struct MeScreen: View {
             .labelStyle(.iconOnly).fontWeight(.semibold).buttonStyle(.bordered).buttonBorderShape(.circle).foregroundStyle(.primary)
     }
 
-    private func list(_ k: Library) -> Paged<Post> {
-        if let l = lists[k] { return l }
-        let l = Paged<Post> { try await AweClient.shared.library(k, $0) }
-        DispatchQueue.main.async { if lists[k] == nil { lists[k] = l } }
-        return l
-    }
 }
 
 /// 别人的主页
@@ -94,7 +151,7 @@ struct AuthorScreen: View {
                             .labelStyle(.iconOnly).fontWeight(.semibold).buttonStyle(.bordered).buttonBorderShape(.circle).foregroundStyle(.primary)
                         if let followed {
                             Button(followed ? "已关注" : "关注") { setFollowed(!followed) }
-                                .font(.subheadline.weight(.semibold))
+                                .contentFont(15, fallback: .subheadline.weight(.semibold))
                                 .buttonStyle(.bordered)
                                 .buttonBorderShape(.capsule)
                                 .foregroundStyle(followed ? .secondary : .primary)
@@ -104,7 +161,7 @@ struct AuthorScreen: View {
                         }
                     }
                 }
-                Text("作品 \(profile?.works.short ?? "")").font(.headline).frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 16).padding(.top, 22).padding(.bottom, 10)
+                Text("作品 \(profile?.works.short ?? "")").contentFont(17, fallback: .headline).frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 16).padding(.top, 22).padding(.bottom, 10)
                 PostGrid(list: list, name: author.name, resume: resume)
             }
         }
@@ -194,8 +251,8 @@ struct ProfileHeader<Action: View>: View {
             HStack(spacing: 16) {
                 Avatar(url: author?.avatar, size: 72)
                 VStack(alignment: .leading, spacing: 4) {
-                    Text(author?.name ?? " ").font(.title2.bold()).lineLimit(1).minimumScaleFactor(0.8)
-                    if let place = profile?.place, !place.isEmpty { Text(place).font(.footnote).foregroundStyle(.secondary) }
+                    Text(author?.name ?? " ").contentFont(22, fallback: .title2.bold()).lineLimit(1).minimumScaleFactor(0.8)
+                    if let place = profile?.place, !place.isEmpty { Text(place).contentFont(13, fallback: .footnote).foregroundStyle(.secondary) }
                 }
                 Spacer(minLength: 0)
                 action
@@ -205,7 +262,7 @@ struct ProfileHeader<Action: View>: View {
                 stat(profile?.likes, "获赞")
                 stat(profile?.following, "关注")
             }
-            if let s = profile?.signature, !s.isEmpty { RichText(s, size: 18).font(.subheadline).lineLimit(6).textSelection(.enabled) }
+            if let s = profile?.signature, !s.isEmpty { RichText(s, size: 18).contentFont(15, fallback: .subheadline).lineLimit(6).textSelection(.enabled) }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.horizontal, 16).padding(.top, 8)
@@ -214,8 +271,8 @@ struct ProfileHeader<Action: View>: View {
 
     private func stat(_ n: Int?, _ label: String) -> some View {
         HStack(alignment: .firstTextBaseline, spacing: 4) {
-            Text(n?.short ?? "–").font(.headline.monospacedDigit()).contentTransition(.numericText())
-            Text(label).font(.subheadline).foregroundStyle(.secondary)
+            Text(n?.short ?? "–").contentFont(17, fallback: .headline.monospacedDigit()).contentTransition(.numericText())
+            Text(label).contentFont(15, fallback: .subheadline).foregroundStyle(.secondary)
         }
         .accessibilityElement(children: .combine)
     }

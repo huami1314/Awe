@@ -105,11 +105,27 @@ final class CommentsModel {
     }
 }
 
+enum CommentTimeStyle: String, CaseIterable {
+    case smart = "智能时间（原版）"
+    case relative = "始终相对时间"
+    case exact = "绝对时间"
+
+    func formatted(_ date: Date) -> String {
+        switch self {
+        case .smart: date.relative
+        case .relative: PublishedLabel.formatted(date, style: .relative)
+        case .exact: PublishedLabel.formatted(date, style: .exact)
+        }
+    }
+}
+
 /// 玻璃条打开之后的样子：完整文案、几个动作，往下就是评论。
 /// 窄屏上是系统半屏面板，展开的 Duo 上停在视频旁边，内容是同一份
 struct PostPanel: View {
+    @AppStorage("comments.published") private var commentTime = CommentTimeStyle.smart
     let post: Post
     let feed: FeedModel
+    let perform: ((WheelRequest) -> Void)?
     var close: () -> Void
     /// 自己占一块屏幕，不是贴着底边的面板
     var isDocked = false
@@ -126,10 +142,11 @@ struct PostPanel: View {
     /// 拉到顶时右上角是系统的时间和电量，头一行让开它
     @State private var strip: CGFloat = 0
 
-    init(post: Post, model: FeedModel, isDocked: Bool = false, bottomGap: CGFloat? = nil, close: @escaping () -> Void) {
+    init(post: Post, model: FeedModel, isDocked: Bool = false, bottomGap: CGFloat? = nil, perform: ((WheelRequest) -> Void)? = nil, close: @escaping () -> Void) {
         self.isDocked = isDocked
         self.bottomGap = bottomGap
         self.post = post
+        self.perform = perform
         self.feed = model
         self.close = close
         self.model = model.comments(for: post)
@@ -141,7 +158,7 @@ struct PostPanel: View {
         ScrollViewReader { scroll in
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 0) {
-                    PostHeader(post: post, model: feed, strip: strip, openAuthor: openAuthor) { close(); router.open(.settings) }
+                    PostHeader(post: post, model: feed, commentTime: commentTime, perform: perform, strip: strip, openAuthor: openAuthor) { close(); router.open(.settings) }
                         .padding(.horizontal, 20).padding(.bottom, 14)
                         .id("post-header")
                     ForEach(model.items) { c in
@@ -156,6 +173,15 @@ struct PostPanel: View {
             }
             .scrollPosition($model.scrollPosition)
         }
+        .environment(\.openURL, OpenURLAction { url in
+            guard url.scheme == "awe-topic", url.host == "search" else { return .systemAction }
+            let tag = url.lastPathComponent
+            guard !tag.isEmpty else { return .discarded }
+            target = nil
+            close()
+            router.open(.topic(tag))
+            return .handled
+        })
         .contentMargins(.top, 28, for: .scrollContent)
         .scrollDismissesKeyboard(.interactively)
         .scrollEdgeEffectStyle(.soft, for: .all)
@@ -221,7 +247,7 @@ struct PostPanel: View {
                 Button { fold(c, scroll) } label: { Text("收起").padding(.horizontal, 20).frame(minHeight: 44).contentShape(.rect) }
             }
         }
-        .font(.footnote.weight(.medium))
+        .contentFont(13, fallback: .footnote.weight(.medium))
         .foregroundStyle(.secondary)
         .buttonStyle(.plain)
     }
@@ -243,7 +269,7 @@ struct PostPanel: View {
                     if let to = c.replyToName { Image(systemName: "arrowtriangle.right.fill").imageScale(.small); Text(to) }
                 }
                 .font(.system(size: 13)).foregroundStyle(.secondary).lineLimit(1)
-                if !c.text.isEmpty { RichText(c.text).font(.system(size: 15)).fixedSize(horizontal: false, vertical: true) }
+                if !c.text.isEmpty { RichText(c.text, topics: true).contentFont(15, fallback: .system(size: 15)).fixedSize(horizontal: false, vertical: true) }
                 if !c.pictures.isEmpty {
                     HStack(spacing: 6) {
                         ForEach(c.pictures, id: \.self) { p in
@@ -258,10 +284,10 @@ struct PostPanel: View {
                     .padding(.top, 2)
                 }
                 HStack(spacing: 12) {
-                    Text([c.date.relative, c.place].compactMap { $0 }.joined(separator: " · "))
-                    Text("回复").fontWeight(.medium)
+                    Text([commentTime.formatted(c.date), c.place].compactMap { $0 }.joined(separator: " · "))
+                    Text("回复").fontWeight(.medium).fixedSize()
                 }
-                .font(.caption).foregroundStyle(.secondary)
+                .contentFont(12, fallback: .caption).foregroundStyle(.secondary)
                 .padding(.top, 1)
             }
             Spacer(minLength: 4)
@@ -272,7 +298,7 @@ struct PostPanel: View {
                         .font(.system(size: 17))
                         .contentTransition(.symbolEffect(.replace))
                         .symbolEffect(.bounce, value: on)
-                    Text(model.likeCount(c) > 0 ? model.likeCount(c).short : " ").font(.caption2.monospacedDigit()).contentTransition(.numericText())
+                    Text(model.likeCount(c) > 0 ? model.likeCount(c).short : " ").contentFont(11, fallback: .caption2.monospacedDigit()).contentTransition(.numericText())
                 }
                 .foregroundStyle(on ? AnyShapeStyle(Color.brand) : AnyShapeStyle(.secondary))
                 .frame(minWidth: 34, minHeight: 38)
@@ -331,16 +357,16 @@ private struct PanelCaption: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
-            RichText(text, size: 21).font(.body).textSelection(.enabled).lineLimit(isOpen ? nil : 4)
+            RichText(text, size: 21, topics: true).contentFont(17, fallback: .body).textSelection(.enabled).lineLimit(isOpen ? nil : 4)
                 .fixedSize(horizontal: false, vertical: true)
                 .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { shown = $0 }
                 .background(alignment: .top) {
-                    RichText(text, size: 21).font(.body).fixedSize(horizontal: false, vertical: true).hidden()
+                    RichText(text, size: 21, topics: true).contentFont(17, fallback: .body).fixedSize(horizontal: false, vertical: true).hidden()
                         .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { whole = $0 }
                 }
             if isOpen || whole > shown + 2 {
                 Button(isOpen ? "收起" : "展开") { withAnimation(.smooth(duration: 0.3)) { isOpen.toggle() } }
-                    .font(.subheadline.weight(.medium)).foregroundStyle(.secondary).buttonStyle(.plain)
+                    .contentFont(15, fallback: .subheadline.weight(.medium)).foregroundStyle(.secondary).buttonStyle(.plain)
                     .frame(minHeight: 32).contentShape(.rect)
             }
         }
@@ -350,6 +376,8 @@ private struct PanelCaption: View {
 private struct PostHeader: View {
     let post: Post
     let model: FeedModel
+    let commentTime: CommentTimeStyle
+    let perform: ((WheelRequest) -> Void)?
     var strip: CGFloat = 0
     let openAuthor: (Author) -> Void
     let openSettings: () -> Void
@@ -365,8 +393,8 @@ private struct PostHeader: View {
                     HStack(spacing: 12) {
                         Avatar(url: post.author.avatar, size: 44)
                         VStack(alignment: .leading, spacing: 2) {
-                            Text(post.author.name).font(.headline).lineLimit(1)
-                            PostMeta(post: post, declares: true).font(.footnote).foregroundStyle(.secondary).lineLimit(2)
+                            Text(post.author.name).contentFont(17, fallback: .headline).lineLimit(1)
+                            PostMeta(post: post, declares: true, timeStyle: commentTime).contentFont(13, fallback: .footnote).foregroundStyle(.secondary).lineLimit(2)
                         }
                     }
                     .contentShape(.rect)
@@ -375,7 +403,7 @@ private struct PostHeader: View {
                 Spacer(minLength: 0)
                 if !client.isMe(post.author) {
                     Button(r.isFollowed ? "已关注" : "关注") { r.toggleFollow(post, client: client, router: router) }
-                        .font(.subheadline.weight(.semibold))
+                        .contentFont(15, fallback: .subheadline.weight(.semibold))
                         .buttonStyle(.bordered)
                         .buttonBorderShape(.capsule)
                         .foregroundStyle(r.isFollowed ? .secondary : .primary)
@@ -389,10 +417,10 @@ private struct PostHeader: View {
                 action(r.isCollected ? "star.fill" : "star", r.collects.short, "收藏", tint: r.isCollected ? .yellow : nil) { r.toggleCollect(post, client: client, router: router) }
                 Button { shares = true } label: { label("square.and.arrow.up", post.shares.short, nil) }.buttonStyle(.plain).accessibilityLabel("分享")
                     .background(Color.clear.sheet(isPresented: $shares) { ShareSheet(post: post) })
-                MoreMenu(post: post, model: model, openSettings: openSettings) { label("ellipsis", nil, nil) }
+                MoreMenu(post: post, model: model, perform: perform, openSettings: openSettings) { label("ellipsis", nil, nil) }
             }
             .padding(.horizontal, -4)
-            Text(r.comments > 0 ? "\(r.comments.short) 条评论" : "评论").font(.headline).padding(.top, 4)
+            Text(r.comments > 0 ? "\(r.comments.short) 条评论" : "评论").contentFont(17, fallback: .headline).padding(.top, 4)
         }
     }
 
@@ -414,7 +442,7 @@ private struct PostHeader: View {
                 .symbolEffect(.bounce, value: tint != nil)
                 .symbolEffect(.bounce, options: .speed(1.6), value: bounce)
                 .frame(height: 24)
-            if let text { Text(text).font(.subheadline.monospacedDigit()).lineLimit(1).minimumScaleFactor(0.75).foregroundStyle(.secondary).contentTransition(.numericText()) }
+            if let text { Text(text).contentFont(15, fallback: .subheadline.monospacedDigit()).lineLimit(1).minimumScaleFactor(0.75).foregroundStyle(.secondary).contentTransition(.numericText()) }
         }
         .padding(.horizontal, 4)
         .frame(maxWidth: text == nil ? 40 : .infinity, minHeight: 44, alignment: text == nil ? .trailing : .leading)
@@ -422,10 +450,11 @@ private struct PostHeader: View {
     }
 }
 
-/// 清晰度、倍速、保存、不感兴趣：系统菜单
+/// 评论面板分享量右侧的更多菜单。清晰度和倍速保留系统选择器。
 private struct MoreMenu<Label: View>: View {
     let post: Post
     let model: FeedModel
+    let perform: ((WheelRequest) -> Void)?
     let openSettings: () -> Void
     @ViewBuilder var label: Label
     @Environment(AweClient.self) private var client
@@ -448,8 +477,20 @@ private struct MoreMenu<Label: View>: View {
                         .pickerStyle(.menu)
                 }
             }
-            Button("保存到相册", systemImage: "square.and.arrow.down", action: tools.save)
-            Button("不感兴趣", systemImage: "hand.thumbsdown", action: tools.dislike)
+            if let perform {
+                ForEach(WheelAction.commentActions(gallery: post.isGallery).filter { $0 != .quality }, id: \.self) { action in
+                    let enabled = action == .autoNext && (model.isSeries || AutoPlay.on)
+                    let icon = enabled ? "repeat.circle.fill" : (post.isGallery && action == .save ? "photo.stack" : action.icon)
+                    let title = action.title(gallery: post.isGallery) + (enabled ? "（已开启）" : "")
+                    Button(title, systemImage: icon) {
+                        perform(WheelRequest(action: action, post: post))
+                    }
+                }
+            } else {
+                // 听抖音沿用原有菜单。
+                Button("保存到相册", systemImage: "square.and.arrow.down", action: tools.save)
+                Button("不感兴趣", systemImage: "hand.thumbsdown", action: tools.dislike)
+            }
             Section { Button("设置", systemImage: "gearshape", action: openSettings) }
         } label: { label }
             .buttonStyle(.plain)
@@ -464,6 +505,7 @@ struct PictureViewer: View {
     let url: URL?
     var key = ""
     var data: Data?
+    var onViewed: ((UIImage) -> Void)? = nil
     @Environment(\.dismiss) private var dismiss
     @State private var image: UIImage?
     /// 手指拉了多远，松手或者被系统打断就自己弹回去
@@ -491,6 +533,7 @@ struct PictureViewer: View {
         .environment(\.colorScheme, .dark)
         .task {
             if let data { image = UIImage(data: data) } else if let url { image = await ImageStore.shared.image(url, pixels: 2400, key: key) }
+            if let image, !Task.isCancelled { onViewed?(image) }
         }
     }
 

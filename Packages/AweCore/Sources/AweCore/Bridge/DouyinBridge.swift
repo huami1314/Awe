@@ -43,6 +43,7 @@ struct DYAweme: Identifiable, Codable, Equatable, Sendable {
     var liveVideos: [String]? = nil
     let author: Author
     let stats: Stats
+    var shortShare: String? = nil
     let music: String
     /// 图文作品的背景音乐地址（视频作品不用它）
     var musicURL: String? = nil
@@ -121,8 +122,8 @@ struct DYAweme: Identifiable, Codable, Equatable, Sendable {
         return parts.isEmpty ? nil : parts.joined(separator: " · ")
     }
 
-    struct Author: Codable, Hashable { let name: String; let avatar: String?; let secUid: String?; var uid: String? = nil; var follow: Int? = nil; var follower: Int? = nil }
-    struct Stats: Codable, Equatable { let digg: Int; let comment: Int; let collect: Int; let share: Int; var play: Int? = nil }
+    struct Author: Codable, Hashable { let name: String; let avatar: String?; let secUid: String?; var uid: String? = nil; var follow: Int? = nil; var follower: Int? = nil; var handle: String? = nil }
+    struct Stats: Codable, Equatable { let digg: Int; let comment: Int; let collect: Int; let share: Int; var play: Int? = nil; var recommend: Int? = nil; var download: Int? = nil }
 
     /// 视频画面高宽比，不是界面方向。界面布局看容器尺寸 / size class。
     var isTallFrame: Bool { height > width * 1.05 }
@@ -777,8 +778,14 @@ final class DouyinBridge: NSObject, ObservableObject, WKNavigationDelegate {
     })();
     """
 
-    func fetchFeed() async throws -> (items: [DYAweme], hasMore: Bool) {
-        await DYGuest.ensure()
+    func fetchFeed(accountOnly: Bool = false) async throws -> (items: [DYAweme], hasMore: Bool) {
+        if accountOnly {
+            // 用当前网页账号确认登录，失败直接返回错误，不走游客初始化。
+            _ = try await selfProfile()
+            try Task.checkCancellation()
+        } else {
+            await DYGuest.ensure()
+        }
         refreshIndex += 1
         let args: [String: Any] = ["refresh": String(refreshIndex), "install": String(Self.installTime),
                                    "pull": refreshIndex <= 2 ? "0" : "2"]
@@ -1205,7 +1212,15 @@ final class DouyinBridge: NSObject, ObservableObject, WKNavigationDelegate {
     // format=dash 的档只有画面没有声音（音轨单独给），只能用 format=mp4 的
     // 档名末位 _2 = 字节自研 ByteVC2（文件里是 bvc2），iPhone 解不了 → 有声没画面。
     // 普通视频的 H.265 档末位是 _1（hvc1，能解）。播放地址只从能解的档里挑。
-    const decodable = r => !/_2$/.test(r.gear_name || '');
+    const decodable = r => !/_2$/.test(r.gear_name || '') &&
+      !/bytevc2|bvc2|vp9|av01|av1/i.test([r.codec_type, r.codec, r.gear_name].join(' '));
+    const nativeScore = r => {
+      const fps = Math.min(60, Math.max(0, Number(r.fps || r.frame_rate || 0) || 0));
+      const hevc = +r.is_h265 === 1 || /h265|hevc|hvc1/i.test(r.codec_type || '');
+      const hdr = +r.is_hdr === 1 || /hdr10|hlg/i.test(r.gear_name || '');
+      return (Math.max(0, +r.bit_rate || 0) + 1) * (hevc ? 1.4 : 1) *
+             (1 + fps / 600) * (hdr && hevc ? 1.04 : 1);
+    };
     const withAudio = r => (!r.format || r.format === 'mp4') && decodable(r);
     // 弱网档：档名带 adapt_lowest / lower 且不超过 1080p。
     // 2K / 4K 档也叫 adapt_lowest_1440_1、adapt_lowest_4_1、…_adapt_lower_4_1（H.265，码率不低），不能按名字一起丢掉
@@ -1235,8 +1250,10 @@ final class DouyinBridge: NSObject, ObservableObject, WKNavigationDelegate {
         if (weakGear(r)) continue;
         const res = resOf(r);
         if (!res) continue;
-        const score = (r.bit_rate || 0) * (r.is_h265 ? 1.4 : 1);
-        if (!best[res] || score > best[res].score) best[res] = { score, url: pickRedirect(r.play_addr.url_list) || pickPlay(r.play_addr.url_list) };
+        const score = nativeScore(r);
+        const url = pickRedirect(r.play_addr.url_list) || pickPlay(r.play_addr.url_list);
+        if (!url) continue;
+        if (!best[res] || score > best[res].score) best[res] = { score, url };
       }
       return Object.keys(best).map(k => ({ res: +k, url: best[k].url })).filter(g => g.url).sort((x, y) => y.res - x.res);
     };
@@ -1295,15 +1312,18 @@ final class DouyinBridge: NSObject, ObservableObject, WKNavigationDelegate {
         poster: first(v.cover) || null,
         images: (a.images || []).map(i => first(i)).filter(Boolean),
         liveVideos: liveVideoList(a),
-        author: { name: (a.author && a.author.nickname) || '', avatar: a.author && first(a.author.avatar_thumb), secUid: a.author && a.author.sec_uid, uid: a.author && a.author.uid ? String(a.author.uid) : null, follow: a.author ? (a.author.follow_status || 0) : 0 },
+        author: { name: (a.author && a.author.nickname) || '', avatar: a.author && first(a.author.avatar_thumb), secUid: a.author && a.author.sec_uid, uid: a.author && a.author.uid ? String(a.author.uid) : null, handle: a.author ? [a.author.unique_id,a.author.uniqueId,a.author.short_id,a.author.shortId].map(x=>String(x || '').trim()).find(x=>x && x !== '0') || null : null, follow: a.author ? (a.author.follow_status || 0) : 0 },
         awemeType: a.aweme_type || 0,
         isTop: (a.is_top === true || Number(a.is_top) === 1) ? 1 : 0,
         publishedAt: typeof a.create_time === 'number' && Number.isFinite(a.create_time) && a.create_time > 0 ? a.create_time : null,
         publicationCityCode: typeof a.city === 'string' ? a.city : Number.isSafeInteger(a.city) ? String(a.city) : null,
         publicationCountry: a.region == null ? null : typeof a.region === 'string' ? a.region : '?',
         aiDeclaration: a.risk_infos && typeof a.risk_infos.content === 'string' && /(?:\bAI\b|人工智能)/i.test(a.risk_infos.content) ? (a.risk_infos.content.trim() || null) : null,
-        stats: { digg: st.digg_count || 0, comment: st.comment_count || 0, collect: st.collect_count || 0, share: st.share_count || 0, play: st.play_count == null ? null : Number(st.play_count) },
+        stats: { digg: st.digg_count || 0, comment: st.comment_count || 0, collect: st.collect_count || 0, share: st.share_count || 0, play: st.play_count == null ? null : Number(st.play_count),
+          recommend: st.recommend_count == null ? null : Number(st.recommend_count),
+          download: st.download_count == null ? null : Number(st.download_count) },
         music: (a.music && a.music.title) || '',
+        shortShare: [a.share_url, a.shareUrl, a.share_info?.share_url, a.share_info?.share_desc, a.share_info?.share_title, a.shareInfo?.shareUrl, a.shareInfo?.shareDesc].find(v => typeof v === 'string' && v.includes('https://v.douyin.com/')) || null,
         musicURL: galleryMusic(a),
         musicID: (a.music && (a.music.id_str || (a.music.id != null ? String(a.music.id) : ''))) || null,
         mixID: (a.mix_info && a.mix_info.mix_id) ? String(a.mix_info.mix_id) : null,

@@ -2,6 +2,8 @@
 import AVFoundation
 import Observation
 import UIKit
+import CoreImage
+import Metal
 
 /// 当前这条的播放状态。只有进度条读它，别的界面不跟着刷新。
 @MainActor
@@ -74,6 +76,9 @@ public final class PlayerPool {
         danmaku { $0.toggled(s.player.currentTime().seconds, playing: true, rate: Double(effectiveRate)) }
     }
 
+    public var playbackMuted = false {
+        didSet { for slot in slots { slot.player.isMuted = playbackMuted } }
+    }
     private let slots = [Slot(), Slot(), Slot()]
     @ObservationIgnored private var posts: [String: Post] = [:]
     @ObservationIgnored private var tracks: [String: DanmakuTrack] = [:]
@@ -81,10 +86,24 @@ public final class PlayerPool {
     @ObservationIgnored private lazy var slides = SlideShow(clock: clock)
     private let galleries = NSMapTable<AnyObject, NSString>.weakToStrongObjects()
     @ObservationIgnored private var positions: [String: Double] = [:]
+    @ObservationIgnored private let enhancement = DisplayEnhancement()
     @ObservationIgnored private var ticker: (AVPlayer, Any)?
     @ObservationIgnored private var status: NSKeyValueObservation?
     @ObservationIgnored private var switching: Task<Void, Never>?
     @ObservationIgnored private var stalled: Task<Void, Never>?
+    @ObservationIgnored private var playbackEpoch: UInt = 0
+
+    /// 同一作品切画质会换播放器，小窗切片则保留播放器换 item。
+    /// 两种情况都要忽略已经排到主线程的旧回调。
+    private func invalidatePlaybackCallbacks() {
+        playbackEpoch &+= 1
+        stalled?.cancel()
+        stalled = nil
+        status = nil
+        isSeeking = false
+        seekTarget = nil
+        clock.isWaiting = false
+    }
     /// 流里的直播：同时只连当前这一间
     @ObservationIgnored private lazy var live = LivePlayer()
     @ObservationIgnored private var tuning: Task<Void, Never>?
@@ -293,9 +312,9 @@ public final class PlayerPool {
 
     private func install(_ item: AVPlayerItem, in s: Slot) {
         if let o = s.endObserver { NotificationCenter.default.removeObserver(o) }
-        s.endObserver = NotificationCenter.default.addObserver(forName: AVPlayerItem.didPlayToEndTimeNotification, object: item, queue: .main) { [weak self, weak s] _ in
+        s.endObserver = NotificationCenter.default.addObserver(forName: AVPlayerItem.didPlayToEndTimeNotification, object: item, queue: .main) { [weak self, weak s, weak item] _ in
             MainActor.assumeIsolated {
-                guard let self, let s, s.postID == self.currentID, !s.leads else { return }
+                guard let self, let s, let item, s.player.currentItem === item, s.postID == self.currentID, !s.leads else { return }
                 self.finished(s)
             }
         }
@@ -322,9 +341,8 @@ public final class PlayerPool {
         // 收掉当前条的观察，但不停这个播放器（小窗继续显示它）
         switching?.cancel(); switching = nil
         boost = nil
-        if let (p, t) = ticker { p.removeTimeObserver(t); ticker = nil }
-        status = nil
-        stalled?.cancel()
+        if let (p, t) = ticker { p.removeTimeObserver(t); ticker = nil; enhancement.reset() }
+        invalidatePlaybackCallbacks()
         rejoining?.cancel()
         pacing?.cancel()
         silence(s)
@@ -419,9 +437,8 @@ public final class PlayerPool {
     private func leave(_ id: String?) {
         switching?.cancel(); switching = nil
         boost = nil
-        if let (p, t) = ticker { p.removeTimeObserver(t); ticker = nil }
-        status = nil
-        stalled?.cancel()
+        if let (p, t) = ticker { p.removeTimeObserver(t); ticker = nil; enhancement.reset() }
+        invalidatePlaybackCallbacks()
         if clock.pageCount > 0 { slides.leave() }
         if let id, posts[id]?.live != nil { tune(nil); return }
         guard let id, let s = slot(id) else { return }
@@ -445,9 +462,12 @@ public final class PlayerPool {
 
     private func watch(_ s: Slot, _ post: Post) {
         let id = post.id, player = s.player, streamed = post.live == nil && !post.isGallery
+        let epoch = playbackEpoch
         let token = player.addPeriodicTimeObserver(forInterval: CMTime(value: 1, timescale: 4), queue: .main) { [weak self] t in
             MainActor.assumeIsolated {
-                guard let self, self.currentID == id, self.slot(id)?.leads != true, let item = player.currentItem else { return }
+                guard let self, self.playbackEpoch == epoch, self.currentID == id,
+                      let active = self.slot(id), active.player === player, !active.leads,
+                      let item = player.currentItem, t.seconds.isFinite else { return }
                 let now = t.seconds
                 // 图集里放的是配乐，进度按第几张算
                 guard post.live != nil || !post.isGallery else { return }
@@ -455,9 +475,10 @@ public final class PlayerPool {
                 let d = item.duration.seconds
                 if d.isFinite, d > 0, abs(d - self.clock.duration) > 0.05 { self.clock.duration = d }
                 guard streamed else { return }
-                DYStreamStore.shared.setPlayhead(id, now)
-                if let r = item.loadedTimeRanges.map(\.timeRangeValue).first(where: { $0.containsTime(t) }) {
-                    DYStreamStore.shared.setBuffered(id, r.end.seconds - now)
+                self.enhancement.update(item, rate: player.rate, listening: self.listens)
+                if !self.isSeeking {
+                    DYStreamStore.shared.setPlayhead(id, now)
+                    DYStreamStore.shared.setBuffered(id, Self.bufferAhead(item, at: t))
                 }
                 guard !self.isSeeking, DanmakuSettings.shared.isOn else { return }
                 // 只是划过去的不拉
@@ -467,26 +488,56 @@ public final class PlayerPool {
         }
         ticker = (player, token)
         status = player.observe(\.timeControlStatus, options: [.initial]) { [weak self] p, _ in
-            let waiting = p.timeControlStatus == .waitingToPlayAtSpecifiedRate
             Task { @MainActor in
-                guard let self, self.currentID == id else { return }
+                guard let self, self.playbackEpoch == epoch, self.currentID == id,
+                      self.slot(id)?.player === p else { return }
+                let waiting = p.timeControlStatus == .waitingToPlayAtSpecifiedRate
                 self.clock.isWaiting = waiting
-                if waiting, streamed { self.resumeWhenReady(id, p) }
+                self.stalled?.cancel()
+                if waiting, streamed { self.monitorBuffer(id, p, epoch: epoch) }
             }
         }
     }
 
-    /// 停下来等数据时，播放器不再报进度，下载那边以为缓冲还够就不往下给，播放器又嫌不够不肯放，两边互相等。
-    /// 这段时间由这里报真实的缓冲，够放几秒就直接接着放
-    private func resumeWhenReady(_ id: String, _ player: AVPlayer) {
-        stalled?.cancel()
-        stalled = Task { [weak self] in
-            while true {
-                try? await Task.sleep(for: .milliseconds(300))
-                guard !Task.isCancelled, let self, self.currentID == id, player.timeControlStatus == .waitingToPlayAtSpecifiedRate, let item = player.currentItem else { return }
-                let now = player.currentTime(), end = item.loadedTimeRanges.map(\.timeRangeValue).first { $0.containsTime(now) }?.end.seconds ?? now.seconds
-                DYStreamStore.shared.setBuffered(id, end - now.seconds)
-                if end - now.seconds > 3 || end > item.duration.seconds - 0.5 { player.playImmediately(atRate: self.effectiveRate); return }
+    private static func bufferAhead(_ item: AVPlayerItem, at time: CMTime) -> Double {
+        guard time.seconds.isFinite else { return 0 }
+        var end = time
+        for value in item.loadedTimeRanges {
+            let range = value.timeRangeValue
+            if range.start <= end, range.end > end { end = range.end }
+        }
+        let seconds = end.seconds - time.seconds
+        return seconds.isFinite ? max(0, seconds) : 0
+    }
+
+    /// 等待时没有定时进度回调，仍要向自定义加载器报告真实余量。
+    /// 由 AVPlayer 按音视频共同的时间基恢复，不按固定缓冲秒数强行起播。
+    private func monitorBuffer(_ id: String, _ player: AVPlayer, epoch: UInt) {
+        stalled = Task { [weak self, weak player] in
+            var ticks = 0
+            while !Task.isCancelled {
+                guard let self, let player, self.playbackEpoch == epoch, self.currentID == id,
+                      !self.userPaused, !self.suspended, player.timeControlStatus == .waitingToPlayAtSpecifiedRate,
+                      let item = player.currentItem else { return }
+                let time = player.currentTime()
+                if !self.isSeeking, time.seconds.isFinite {
+                    let ahead = Self.bufferAhead(item, at: time)
+                    DYStreamStore.shared.setBuffered(id, ahead)
+                    // 自定义加载器可能已到前瞻上限，只有长时间等待且已具备连续播放条件才兜底。
+                    if ticks >= 20, player.reasonForWaitingToPlay == .toMinimizeStalls,
+                       item.status == .readyToPlay, !item.isPlaybackBufferEmpty,
+                       item.isPlaybackLikelyToKeepUp || item.isPlaybackBufferFull,
+                       ahead > 0, ahead >= 6 * Double(self.effectiveRate) || time.seconds + ahead >= item.duration.seconds - 0.05 {
+                        player.playImmediately(atRate: self.effectiveRate)
+                        return
+                    }
+                    if ticks == 5 {
+                        let lost = item.accessLog()?.events.last?.numberOfDroppedVideoFrames ?? 0
+                        DYLiveModel.log("DDPLAYWAIT at=\(time.seconds) ahead=\(ahead) drops=\(lost) rate=\(self.effectiveRate)")
+                    }
+                }
+                ticks += 1
+                do { try await Task.sleep(for: .milliseconds(300)) } catch { return }
             }
         }
     }
@@ -551,8 +602,8 @@ public final class PlayerPool {
 
     /// 听着的时候回了桌面，或者回来了。系统会停掉只有画面的播放器，所以走的时候画面摘掉、声音自己走时间；
     /// 回来时画面追上声音，再一起走
-    public func setAway(_ on: Bool) {
-        let on = on && listens
+    public func setAway(_ on: Bool, feedAudio: Bool = false) {
+        let on = on && (listens || feedAudio)
         guard isAway != on else { return }
         isAway = on
         SoundTrack.stayOpen(on)
@@ -563,6 +614,7 @@ public final class PlayerPool {
             if s.leads { s.player.pause() } else { s.player.audiovisualBackgroundPlaybackPolicy = .continuesIfPossible }
             s.surface?.show(nil)
         } else {
+            s.player.audiovisualBackgroundPlaybackPolicy = .automatic
             s.surface?.show(s.player)
             if s.leads { rejoin(s) }
         }
@@ -634,12 +686,12 @@ public final class PlayerPool {
     // MARK: 进度
 
     @ObservationIgnored private var isSeeking = false
-    @ObservationIgnored private var seekTarget: Double?
+    @ObservationIgnored private var seekTarget: (seconds: Double, final: Bool)?
 
     /// 拖动中连续调用：上一次跳完才跳下一次，只追最新的位置
     public func scrub(to seconds: Double, final: Bool) {
         clock.time = seconds
-        seekTarget = seconds
+        seekTarget = (seconds, final)
         if final, let id = currentID { DYStreamStore.shared.noteSeek(id); DYStreamStore.shared.setPlayhead(id, seconds) }
         danmaku { $0.seek(seconds, playing: false, rate: Double(effectiveRate)) }
         if let s = slot(currentID), s.leads {
@@ -649,17 +701,18 @@ public final class PlayerPool {
         }
         guard !isSeeking else { return }
         isSeeking = true
-        chase(final: final)
+        chase()
     }
 
-    private func chase(final: Bool) {
+    private func chase() {
         guard let t = seekTarget, let s = slot(currentID) else { isSeeking = false; return }
         seekTarget = nil
-        let tol = CMTime(seconds: final ? 0.1 : 0.4, preferredTimescale: 600)
-        s.player.seek(to: CMTime(seconds: t, preferredTimescale: 600), toleranceBefore: tol, toleranceAfter: tol) { [weak self] _ in
+        let epoch = playbackEpoch
+        let tol = CMTime(seconds: t.final ? 0.1 : 0.4, preferredTimescale: 600)
+        s.player.seek(to: CMTime(seconds: t.seconds, preferredTimescale: 600), toleranceBefore: tol, toleranceAfter: tol) { [weak self] _ in
             Task { @MainActor in
-                guard let self else { return }
-                if self.seekTarget != nil { self.chase(final: final) } else { self.isSeeking = false }
+                guard let self, self.playbackEpoch == epoch else { return }
+                if self.seekTarget != nil { self.chase() } else { self.isSeeking = false }
             }
         }
     }
@@ -711,14 +764,15 @@ public final class PlayerPool {
     private func isRunning(_ s: Slot) -> Bool { s.leads ? !userPaused : s.player.rate > 0 }
 
     private func swap(_ next: AVPlayer, _ sound: SoundTrack?, into s: Slot, post: Post) {
+        invalidatePlaybackCallbacks()
         let old = s.player
         let playing = isRunning(s) && !userPaused && !suspended
         clock.time = s.time
         rejoining?.cancel()
-        if let (p, t) = ticker { p.removeTimeObserver(t); ticker = nil }
+        if let (p, t) = ticker { p.removeTimeObserver(t); ticker = nil; enhancement.reset() }
         if let o = s.endObserver { NotificationCenter.default.removeObserver(o); s.endObserver = nil }
         silence(s)
-        next.isMuted = false
+        next.isMuted = playbackMuted
         s.player = next
         s.sound = sound
         if let item = next.currentItem { install(item, in: s) }
@@ -742,13 +796,103 @@ public final class PlayerPool {
 
 /// 默认清晰度，Wi-Fi 和蜂窝分开存
 public enum QualityPreference {
-    public static let choices: [Quality] = [.auto, .lines(1080), .lines(720), .lines(540)]
+    public static let choices: [Quality] = [.auto, .highest, .lines(2160), .lines(1440), .lines(1080), .lines(720), .lines(540)]
     public static subscript(cellular cellular: Bool) -> Quality {
-        get { DYVideoQuality.stored(cellular: cellular).target.map(Quality.lines) ?? .auto }
+        get {
+            let choice = DYVideoQuality.stored(cellular: cellular)
+            return choice == .highest ? .highest : choice.target.map(Quality.lines) ?? .auto
+        }
         set {
-            var raw = DYVideoQuality.auto.rawValue
+            var raw = newValue == .highest ? DYVideoQuality.highest.rawValue : DYVideoQuality.auto.rawValue
             if case .lines(let n) = newValue { raw = String(n) }
             UserDefaults.standard.set(raw, forKey: cellular ? DYVideoQuality.cellularKey : DYVideoQuality.wifiKey)
+        }
+    }
+}
+
+
+/// 仅为当前播放项建立空间重采样管线，预加载项和下载文件保持原状。
+@MainActor private final class DisplayEnhancement {
+    private weak var current: AVPlayerItem?
+    private var pending: Task<Void, Never>?
+    private var mode = ""
+    private var lastCheck: TimeInterval = 0
+    private var drops = 0
+    private var blocked = false
+    private var attached = false
+    private static let context = MTLCreateSystemDefaultDevice().map { CIContext(mtlDevice: $0, options: [.cacheIntermediates: false]) }
+
+    func reset() {
+        pending?.cancel()
+        pending = nil
+        if attached { current?.videoComposition = nil }
+        current = nil
+        attached = false
+        blocked = false
+        lastCheck = 0
+        mode = ""
+    }
+
+    func update(_ item: AVPlayerItem, rate: Float, listening: Bool) {
+        let now = CACurrentMediaTime()
+        guard now - lastCheck > 0.9 || (current != nil && current !== item) else { return }
+        let defaults = UserDefaults.standard
+        if listening || !defaults.bool(forKey: "display.enhance") {
+            if current != nil { reset() }
+            lastCheck = now
+            return
+        }
+        if current !== item {
+            reset()
+            current = item
+        }
+        lastCheck = now
+        guard !blocked, item.status == .readyToPlay else { return }
+        let process = ProcessInfo.processInfo
+        let lost = item.accessLog()?.events.last?.numberOfDroppedVideoFrames ?? 0
+        if attached && lost - drops >= 3 { blocked = true }
+        drops = lost
+        let safe = process.thermalState.rawValue < ProcessInfo.ThermalState.serious.rawValue &&
+            !process.isLowPowerModeEnabled && rate <= 1.25 && !blocked
+        let desired = safe ? defaults.string(forKey: "display.strength") ?? "自动" : ""
+        guard desired != mode else { return }
+        mode = desired
+        pending?.cancel()
+        if attached { item.videoComposition = nil; attached = false }
+        guard !desired.isEmpty, item.videoComposition == nil, let context = Self.context else { return }
+        let screen = UIApplication.shared.connectedScenes.compactMap { ($0 as? UIWindowScene)?.screen }.first?.nativeBounds.size
+        guard let screen else { return }
+        pending = Task { [weak self, weak item] in
+            guard let item, let track = try? await item.asset.loadTracks(withMediaType: .video).first,
+                  let (size, transform, formats, fps) = try? await track.load(.naturalSize, .preferredTransform, .formatDescriptions, .nominalFrameRate),
+                  !formats.isEmpty, fps > 0, fps <= 60, !Task.isCancelled else { return }
+            for format in formats {
+                let transfer = CMFormatDescriptionGetExtension(format, extensionKey: kCMFormatDescriptionExtension_TransferFunction) as? String
+                let primaries = CMFormatDescriptionGetExtension(format, extensionKey: kCMFormatDescriptionExtension_ColorPrimaries) as? String
+                guard transfer == "ITU_R_709_2" && primaries == "ITU_R_709_2" else { return }
+            }
+            let oriented = size.applying(transform)
+            let w = abs(oriented.width), h = abs(oriented.height)
+            let short = min(w,h), long = max(w,h)
+            guard short > 0, short <= 1080, long <= 2048 else { return }
+            let scale = min(1.5, min(screen.width, screen.height) / short, max(screen.width, screen.height) / long)
+            guard scale > 1.03 else { return }
+            let target = CGSize(width: floor(w * scale / 2) * 2, height: floor(h * scale / 2) * 2)
+            let amount: Double = desired == "轻度" ? 0.12 : desired == "增强" ? 0.36 : (short <= 720 ? 0.25 : 0.16)
+            let base = AVVideoComposition(asset: item.asset, applyingCIFiltersWithHandler: { request in
+                let input = request.sourceImage
+                let factor = max(target.width / max(1, input.extent.width), target.height / max(1, input.extent.height))
+                let scaled = input.applyingFilter("CILanczosScaleTransform", parameters: [kCIInputScaleKey: factor, kCIInputAspectRatioKey: 1])
+                let output = scaled.clampedToExtent().applyingFilter("CISharpenLuminance", parameters: [kCIInputSharpnessKey: amount])
+                    .cropped(to: CGRect(origin: .zero, size: target))
+                request.finish(with: output, context: context)
+            })
+            guard let composition = base.mutableCopy() as? AVMutableVideoComposition,
+                  let self, !Task.isCancelled, self.current === item, self.mode == desired else { return }
+            composition.renderSize = target
+            composition.sourceTrackIDForFrameTiming = track.trackID
+            item.videoComposition = composition
+            self.attached = true
         }
     }
 }

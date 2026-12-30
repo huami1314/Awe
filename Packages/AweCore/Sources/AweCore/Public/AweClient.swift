@@ -4,6 +4,33 @@ import Foundation
 import Observation
 import WebKit
 
+/// 只跟踪用户发起的保存任务，播放预加载不产生通知。
+public final class MediaTransfer: NSObject, URLSessionDownloadDelegate {
+    public typealias Report = @Sendable (Int64, Int64) -> Void
+    private let report: Report
+    private let httpsOnly: Bool
+
+    public init(httpsOnly: Bool = false, report: @escaping Report) {
+        self.report = report
+        self.httpsOnly = httpsOnly
+        super.init()
+    }
+
+    public func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                           newRequest request: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
+        completionHandler(!httpsOnly || request.url?.scheme?.lowercased() == "https" ? request : nil)
+    }
+
+    public func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask,
+                           didFinishDownloadingTo location: URL) {}
+
+    public func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didWriteData bytes: Int64,
+                           totalBytesWritten done: Int64, totalBytesExpectedToWrite total: Int64) {
+        let step = total > 0 ? max(1, total / 100) : 128 * 1024
+        if done == bytes || done == total || done / step != (done - bytes) / step { report(done, total) }
+    }
+}
+
 /// 界面只跟这一层打交道：签名、原生请求、隐藏网页、登录票据都在里面。
 @MainActor
 @Observable
@@ -87,7 +114,8 @@ public final class AweClient {
     }
 
     public func loadMe() async {
-        guard let u = try? await bridge.selfProfile() else { return }
+        let account = generation
+        guard let u = try? await bridge.selfProfile(), account == generation else { return }
         show(u)
         UserDefaults.standard.set(try? JSONEncoder().encode(u), forKey: Self.meKey)
         // 把自己的 uid 交给私信，免得它还没从响应里学到时，自己发的消息被判成对方的
@@ -149,17 +177,24 @@ public final class AweClient {
 
     // MARK: 信息流
 
-    /// 推荐。默认用 App 的推荐流，拿不到才用网页的；设置里可以直接选网页。广告直接去掉
+    /// Web 保留服务端顺序。App 只取登录后的推荐，不回退到匿名首页流。
     public func recommended() async throws -> [Post] {
-        let session = generation
-        for _ in 0..<(FeedSource.current == .app ? 2 : 0) {
-            if let items = try? await HomeFeed.posts(), !items.isEmpty { return items.map { Post($0, sessionGeneration: session) } }
-            try Task.checkCancellation()
-        }
+        let source = FeedSource.current
+        let accountOnly = source == .app
+        let started = generation
+        if accountOnly { try requireLogin() }
         return try await wrap {
             for _ in 0..<3 {
-                let items = try await self.bridge.fetchFeed().items.filter { $0.isAd != true }
-                if !items.isEmpty { return items.map { Post($0, sessionGeneration: session) } }
+                try Task.checkCancellation()
+                let items = try await self.bridge.fetchFeed(accountOnly: accountOnly).items.filter { $0.isAd != true }
+                guard started == self.generation, source == FeedSource.current else { throw CancellationError() }
+                if accountOnly { try self.requireLogin() }
+                guard !items.isEmpty else { continue }
+                let posts = items.map { Post($0, sessionGeneration: started) }
+                guard accountOnly else { return posts }
+                return AccountFeedOrder.shortFirst(posts) {
+                    $0.live == nil && !$0.isGallery ? $0.duration : nil
+                }
             }
             return []
         }
@@ -172,6 +207,15 @@ public final class AweClient {
     public func post(_ id: String) async throws -> Post {
         let session = generation
         return try await wrap { Post(try await self.bridge.awemeDetail(id), sessionGeneration: session) }
+    }
+
+    public func supplementaryShare(_ post: Post) async -> String? {
+        await DYPublicationRegionClient.shared.shareText(post.id)
+    }
+
+    public func supplementaryPlays(_ post: Post) async -> Int? {
+        guard post.live == nil else { return nil }
+        return await DYPublicationRegionClient.shared.currentPlays(post.id)
     }
 
     /// 起播时报一次，推荐才会跟着看过的内容走。每条只报一次
@@ -195,6 +239,48 @@ public final class AweClient {
 
     public func setCollected(_ post: Post, _ on: Bool) async throws {
         try await act("收藏") { try await self.bridge.favorite(post.id, add: on) }
+    }
+
+    public func watchLater(_ post: Post) async throws {
+        try await act("稍后再看") { try await self.bridge.addWatchLater(post.id) }
+    }
+
+    public func galleryMedia(_ post: Post, image index: Int?, folder: URL, progress: @escaping MediaTransfer.Report = { _, _ in }) async throws -> URL {
+        guard post.isGallery else { throw AweError.failed("当前不是图文作品") }
+        let url: URL
+        let output: URL
+        if let index {
+            let images = post.images
+            guard images.indices.contains(index) else { throw AweError.failed("找不到当前图片") }
+            url = images[index]
+            output = folder.appendingPathComponent("\(index).img")
+        } else {
+            guard let raw = post.raw.musicURL, let music = URL(string: raw) else {
+                throw AweError.failed("此图文未提供配乐")
+            }
+            url = music
+            output = folder.appendingPathComponent("sound")
+        }
+        var request = URLRequest(url: url)
+        DYMedia.headers.forEach { request.setValue($1, forHTTPHeaderField: $0) }
+        let (tmp, response) = try await URLSession.shared.download(for: request, delegate: MediaTransfer(report: progress))
+        guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw AweError.failed("图文素材下载失败") }
+        let ext = (response.suggestedFilename as NSString?)?.pathExtension.lowercased() ?? ""
+        let suffix = ["mp3", "m4a", "mp4", "aac", "wav", "mov"].contains(ext) ? ext :
+            (response.mimeType == "audio/mpeg" ? "mp3" : "mp4")
+        let dest = index == nil ? output.appendingPathExtension(suffix) : output
+        try FileManager.default.moveItem(at: tmp, to: dest)
+        return dest
+    }
+
+    public func coverBytes(_ post: Post, progress: @escaping MediaTransfer.Report = { _, _ in }) async throws -> Data {
+        guard let url = post.cover ?? post.poster else { throw AweError.failed("暂无封面") }
+        var request = URLRequest(url: url)
+        DYMedia.headers.forEach { request.setValue($1, forHTTPHeaderField: $0) }
+        let (file, response) = try await URLSession.shared.download(for: request, delegate: MediaTransfer(report: progress))
+        defer { try? FileManager.default.removeItem(at: file) }
+        guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw AweError.failed("封面下载失败") }
+        return try Data(contentsOf: file)
     }
 
     public func notInterested(_ post: Post) async throws { try await act("不感兴趣") { try await self.bridge.dislike(post.id) } }
@@ -292,6 +378,18 @@ public final class AweClient {
 
     public func library(_ kind: Library, _ cursor: String?) async throws -> Page<Post> {
         try await page { try await bridge.myList(kind.kind, cursor: cursor ?? "0") }
+    }
+
+    public func episodes(of post: Post, cursor: String?) async throws -> Page<Post> {
+        guard let id = post.seriesID else { throw AweError.failed("未找到合集") }
+        return try await wrap {
+            var result = try await self.bridge.episodes(id, cursor: cursor ?? "0")
+            for i in result.items.indices {
+                result.items[i].mixID = id
+                result.items[i].mixName = post.seriesTitle
+            }
+            return Self.page(result)
+        }
     }
 
     // MARK: 搜索
@@ -395,17 +493,24 @@ public final class AweClient {
     // MARK: 下载
 
     /// 下到临时目录，给「保存到相册」用。图集返回多张图，视频返回一个文件
-    public func download(_ post: Post) async throws -> (files: [URL], isVideo: Bool) {
-        let sources = post.isGallery ? post.images : [post.raw.play.flatMap(URL.init(string:))].compactMap { $0 }
+    public func download(_ post: Post, quality: Quality = .auto, progress: @escaping MediaTransfer.Report = { _, _ in }) async throws -> (files: [URL], isVideo: Bool) {
+        let sources: [URL]
+        if post.isGallery { sources = post.images }
+        else if case .lines(let n) = quality {
+            guard let gear = post.raw.gears?.first(where: { $0.res == n }), let url = URL(string: gear.url) else {
+                throw AweError.failed("所选画质已不可用")
+            }
+            sources = [url]
+        } else { sources = [post.raw.play.flatMap(URL.init(string:))].compactMap { $0 } }
         guard !sources.isEmpty else { throw AweError.failed("该作品无法保存") }
-        if !post.isGallery, let local = DYVideoCache.localURL(post.id) { return ([local], true) }
+        if !post.isGallery, quality == .auto, let local = DYVideoCache.localURL(post.id) { return ([local], true) }
         var files: [URL] = []
         for (i, url) in sources.enumerated() {
             var r = URLRequest(url: url)
             DYMedia.headers.forEach { r.setValue($1, forHTTPHeaderField: $0) }
-            let (tmp, resp) = try await URLSession.shared.download(for: r)
+            let (tmp, resp) = try await URLSession.shared.download(for: r, delegate: MediaTransfer(report: progress))
             guard (resp as? HTTPURLResponse)?.statusCode == 200 else { throw AweError.failed("下载失败，请稍后重试") }
-            let to = FileManager.default.temporaryDirectory.appendingPathComponent("\(post.id)_\(i)." + (post.isGallery ? "img" : "mp4"))
+            let to = FileManager.default.temporaryDirectory.appendingPathComponent("\(post.id)_\(UUID().uuidString)_\(i)." + (post.isGallery ? "img" : "mp4"))
             try? FileManager.default.removeItem(at: to)
             try FileManager.default.moveItem(at: tmp, to: to)
             files.append(to)

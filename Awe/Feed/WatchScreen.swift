@@ -12,6 +12,34 @@ struct WatchScreen: View {
     @Environment(AweClient.self) private var client
     @Environment(Router.self) private var router
     @Environment(\.scenePhase) private var scenePhase
+    @AppStorage("watch.up") private var upAction = WheelAction.quality
+    @AppStorage("watch.right") private var rightAction = WheelAction.listen
+    @AppStorage("watch.down") private var downAction = WheelAction.save
+    @AppStorage("watch.left") private var leftAction = WheelAction.recommend
+    @AppStorage("watch.up.gallery") private var galleryUp = WheelAction.comments
+    @AppStorage("watch.right.gallery") private var galleryRight = WheelAction.link
+    @AppStorage("watch.down.gallery") private var galleryDown = WheelAction.save
+    @AppStorage("watch.left.gallery") private var galleryLeft = WheelAction.recommend
+    @AppStorage("watch.authorSwipe") private var authorSwipe = true
+    @AppStorage("watch.background") private var playbackMode = PlaybackMode.clean
+    @AppStorage("watch.dataStyle") private var dataStyle = DataPresentation.sheet
+    @State private var popup: WheelRequest?
+    @State private var request: WheelRequest?
+    @State private var heldID: String?
+    @AppStorage("tap.full") private var fullTap = TapAction.like
+    @AppStorage("play.autonext") private var autoNext = false
+    @AppStorage("copy.caption") private var copyCaption = true
+    @AppStorage("copy.avatar") private var copyAvatar = true
+    @AppStorage("copy.name") private var copyName = true
+    @State private var copyFrames: [CopySpot: CGRect] = [:]
+    @State private var audioFile: AudioFile?
+    @State private var makingMovie = false
+    @State private var exportingAudio = false
+    @AppStorage("tap.layout") private var tapLayout = TapLayout.full
+    @AppStorage("tap.left") private var tapLeft = TapAction.like
+    @AppStorage("tap.right") private var tapRight = TapAction.comment
+    @AppStorage("tap.top") private var tapTop = TapAction.like
+    @AppStorage("tap.bottom") private var tapBottom = TapAction.comment
     @State private var hearts = Hearts()
     @State private var showsPanel = false
     @State private var sheetHeight: CGFloat = 0
@@ -21,11 +49,18 @@ struct WatchScreen: View {
     @State private var writes = false
     /// 按住倍速时滑到了锁定的位置
     @State private var locksSpeed = false
-    /// 长按中间冒出的轮盘：圆心、当前选中的那颗
+    /// 长按滑动时的轮盘：圆心、当前选中的那颗
+    @AppStorage("pad.autoFold") private var autoFold = false
+    @AppStorage("pad.foldSeconds") private var foldSeconds = 3
+    @State private var folded = false
+    @GestureState private var barTouched = false
+    @State private var barWake = 0
+    @State private var wheelTouch = CGPoint.zero
     @State private var wheelCenter: CGPoint?
-    @State private var wheelPostID: String?
     @State private var wheelMain: Int?
     /// 松手落在清晰度上之后，档位条出现在这个高度（nil = 不显示）
+    @State private var pendingCommentAction: WheelRequest?
+    @State private var selectedSeries: FeedModel?
     @State private var qualityAt: CGFloat?
     /// 文案展开了，和它能点的范围
     @State private var readsAll = false
@@ -89,14 +124,16 @@ struct WatchScreen: View {
                 // 还没有作品时点空白处也能收起工具条，有了就由画面自己处理
                 Color(AmbientView.base).onTapGesture { showsTools = false }
                 pages(isLocked: theater) { m, isCurrent in
-                    FeedPager(model: m, isFront: isCurrent && isFront, scene: scenePhase, isClean: isClean && isCurrent, canZoom: fold == nil && !showsPanel && !writes,
+                    FeedPager(model: m, isFront: isCurrent && isFront, scene: scenePhase, playbackMode: playbackMode, isClean: isClean && isCurrent, canZoom: fold == nil && !showsPanel && !writes,
                               // 键盘也算在 safe.bottom 里，画面不跟着它动
                               safe: UIEdgeInsets(top: safe.top, left: safe.leading, bottom: min(safe.bottom, 40), right: fold == nil || side == 0 ? rail : side),
                               // 面板直接盖在画面上，画面不动。只有半折时才分成两半，各占一边
                               systemRight: fold == nil || side == 0 ? rail : 0, obstruction: fold == nil ? 0 : below,
                               dock: docks ? safe.leading + 12 + Self.sideWidth + 12 : 0, closesOnTap: showsTools || fold == nil && showsPanel,
                               isScrollEnabled: isWide || fold != nil || !showsPanel,
-                              onDoubleTap: like, onTap: tapped,
+                              authorEnabled: authorSwipe && wheelCenter == nil && model.pool.boost == nil && !showsPanel && !writes && !showsTools && !isClean,
+                              openAuthor: { router.open(.author($0.author)) },
+                              onDoubleTap: doubleTapped, onTap: tapped,
                               onSpread: { withAnimation(Self.shrink) { isClean = true; showsTools = false; readsAll = false } },
                               onZoom: { on in withAnimation(Self.shrink) { isZoomed = on } },
                               onExitClean: { withAnimation(Self.shrink) { isClean = false; isZoomed = false } },
@@ -114,6 +151,17 @@ struct WatchScreen: View {
                     VStack(spacing: 12) {
                         // 面板开着、正在拖进度时让画面干净
                         let hidesText = isClean || theater || docks || scrub != nil || writes || post.live != nil
+                        if post.live != nil && !isClean && !docks && !writes {
+                            HStack(spacing: 6) {
+                                Image(systemName: "waveform").foregroundStyle(Color.brand)
+                                Text("直播中").contentFont(13, fallback: .caption.bold())
+                            }
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 12).frame(height: 32)
+                            .glassEffect(.regular.tint(.black.opacity(0.14)), in: .capsule)
+                            .frame(maxWidth: .infinity, alignment: .leading).padding(.leading, 6)
+                            .allowsHitTesting(false)
+                        }
                         if !hidesText, !post.isGallery {
                             DanmakuSwitch(write: write).frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 6).padding(.bottom, -14).transition(.opacity)
                         }
@@ -126,7 +174,8 @@ struct WatchScreen: View {
                             DanmakuBar { try await model.pool.sendDanmaku($0) } close: { withAnimation(.smooth(duration: 0.3)) { writes = false } }
                                 .transition(.blurReplace)
                         } else if isWide {
-                            dock(post, isOpen: docks, height: full - safe.top - 8 - Self.barBottom(safe))
+                            adaptiveDock(post, isOpen: docks, height: full - safe.top - 8 - Self.barBottom(safe),
+                                         landscape: geo.size.width > geo.size.height)
                                 .matchedTransitionSource(id: "panel", in: glass)
                                 .transition(.blurReplace)
                         } else {
@@ -180,14 +229,14 @@ struct WatchScreen: View {
               }
               .animation(.smooth(duration: 0.2), value: model.pool.boost == nil)
               .sensoryFeedback(trigger: model.pool.boost != nil) { was, now in now && !was ? .impact(weight: .medium, intensity: 0.9) : nil }
-              .gesture(SpeedHold(pool: model.pool, locks: $locksSpeed, width: width,
-                                 wheel: WheelHold(began: { wheelBegan($0, width: width, full: full) },
-                                                  moved: { wheelMoved($0) }, ended: wheelEnded)) {
-                  model.current.map { !$0.isGallery && $0.live == nil } == true && !writes
+              .gesture(SpeedHold(pool: model.pool, locks: $locksSpeed, size: CGSize(width: width, height: full), wheelOnly: model.current?.isGallery == true,
+                                 wheel: WheelHold(began: { wheelBegan($0, fixed: $1, width: width, full: full) },
+                                                  moved: { wheelMain = $0 }, ended: wheelEnded, cancelled: { wheelMain = nil }), copyAt: copyAt) {
+                  model.current.map { $0.live == nil } == true && !writes
               })
               .overlay {
                   if let c = wheelCenter, let post = model.current {
-                      RadialWheel(center: c, petals: wheelPetals(post), selected: wheelMain)
+                      RadialWheel(center: c, anchor: UnitPoint(x: wheelTouch.x / max(width, 1), y: wheelTouch.y / max(full, 1)), petals: wheelPetals(post), selected: wheelMain)
                   }
               }
               .overlay {
@@ -279,13 +328,24 @@ struct WatchScreen: View {
             .onChange(of: turns) { _, on in Orientation.shared.allowLandscape(on, for: page) }
             .onChange(of: fold != nil) { _, on in if on { isClean = false } }
             .coordinateSpace(.named("watch"))
+            .onPreferenceChange(CopyFrames.self) { copyFrames = $0 }
             .ignoresSafeArea()
             // 图文笔记：宽屏上一打开正文和评论就在旁边
             .onAppear { if model.opensDetail, isWide, fold == nil { showsPanel = true }; Orientation.shared.allowLandscape(turns, for: page) }
             .onDisappear { Orientation.shared.allowLandscape(false, for: page) }
-            .sheet(isPresented: Binding(get: { showsPanel && !isWide && fold == nil }, set: { if !$0 { showsPanel = false } })) {
+            .sheet(isPresented: Binding(get: { showsPanel && !isWide && fold == nil }, set: { if !$0 { showsPanel = false } }), onDismiss: {
+                if let item = pendingCommentAction {
+                    pendingCommentAction = nil
+                    runCommentAction(item)
+                }
+            }) {
                 if let post = model.current {
-                    PostPanel(post: post, model: model) { showsPanel = false }
+                    PostPanel(post: post, model: model, perform: { item in
+                        // 先收起评论弹层，再展示分享、画质、作品数据等弹层。
+                        if item.action == .picture { runCommentAction(item); return }
+                        pendingCommentAction = item
+                        showsPanel = false
+                    }) { showsPanel = false }
                         .id(post.id)
                         // 面板上沿的位置：图集的进度条贴着它
                         .onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).minY - $0.safeAreaInsets.top } action: { top in
@@ -308,6 +368,41 @@ struct WatchScreen: View {
         .overlay {
             if isMain, isFront, !guideSeen, !model.posts.isEmpty, !isClean {
                 GuideOverlay { guideSeen = true }.transition(.opacity)
+            }
+        }
+        .fullScreenCover(item: $popup) { item in
+            WorkSheet(request: item, popup: true)
+                .presentationBackground(.clear)
+        }
+        .sheet(item: Binding(get: { model.selectingSeries }, set: { model.selectingSeries = $0 }), onDismiss: {
+            guard let next = selectedSeries else { return }
+            selectedSeries = nil
+            if case .series(let current) = router.path.last, current === model {
+                var path = router.path
+                path[path.count - 1] = .series(next)
+                router.path = path
+            } else {
+                router.open(.series(next))
+            }
+        }) { post in
+            EpisodePanel(post: post) { next in
+                selectedSeries = next
+                model.selectingSeries = nil
+            }
+            .presentationDetents([.fraction(Self.panelFraction), .fraction(0.98)])
+            .presentationDragIndicator(.visible)
+            .preferredColorScheme(.dark)
+            .quietSheet(dim: 0.28)
+            .presentationContentInteraction(.scrolls)
+        }
+        .sheet(item: $audioFile) { file in
+            AudioExport(file: file).onDisappear { file.remove() }
+        }
+        .sheet(item: $request) { item in
+            if item.action == .recommend || item.action == .forward {
+                ShareSheet(post: item.post, recommending: item.action == .recommend, forwarding: item.action == .forward)
+            } else {
+                WorkSheet(request: item)
             }
         }
         .immersive()
@@ -413,12 +508,51 @@ struct WatchScreen: View {
 
     /// 宽屏上的胶囊和评论面板是同一块玻璃：点一下从原地往上长，收起来又缩回胶囊。
     /// 里面的东西贴着上沿走，头像和名字从胶囊里一路升到面板顶上
+    @ViewBuilder private func adaptiveDock(_ post: Post, isOpen: Bool, height: CGFloat, landscape: Bool) -> some View {
+        if autoFold && UIDevice.current.userInterfaceIdiom == .pad && landscape && !isOpen && !isClean && post.live == nil {
+            let idle = !barTouched && scrub == nil && !model.pool.clock.isPaused && !showsTools && wheelCenter == nil && !writes && model.pool.boost == nil
+            let compact = folded && idle
+            // 同一个 340 pt 内容层始终左对齐。只改变玻璃和裁剪窗口的右端。
+            GlassBar(post: post, model: model, hasGlass: false, folded: compact, locksSpeed: locksSpeed,
+                     scrub: $scrub, burst: { hearts.pop(at: $0, size: 40) }) { opened(post) }
+                .frame(width: 340, height: 54, alignment: .leading)
+                .simultaneousGesture(DragGesture(minimumDistance: 0).updating($barTouched) { _, state, _ in state = true })
+                .allowsHitTesting(!compact)
+                .accessibilityHidden(compact)
+                .frame(width: compact ? 54 : 340, height: 54, alignment: .leading)
+                .clipShape(.capsule)
+                .glassEffect(.regular, in: .capsule)
+                .overlay(alignment: .leading) {
+                    if compact {
+                        Button {
+                            folded = false
+                            barWake += 1
+                        } label: {
+                            Color.clear.frame(width: 54, height: 54).contentShape(.circle)
+                        }
+                        .buttonStyle(.plain).accessibilityLabel("展开作者信息和进度")
+                    }
+                }
+                .frame(width: 340, height: 54, alignment: .leading)
+                .animation(.smooth(duration: 0.38), value: compact)
+                .task(id: "\(post.id)-\(idle)-\(barWake)-\(foldSeconds)") {
+                    folded = false
+                    guard idle else { return }
+                    do { try await Task.sleep(for: .seconds(max(1, foldSeconds))) } catch { return }
+                    if !Task.isCancelled { folded = true }
+                }
+                .onDisappear { folded = false }
+        } else {
+            dock(post, isOpen: isOpen, height: height)
+        }
+    }
+
     private func dock(_ post: Post, isOpen: Bool, height: CGFloat) -> some View {
         let width: CGFloat = isOpen ? Self.sideWidth : clean?.width(post) ?? 340, shape = RoundedRectangle(cornerRadius: isOpen ? 32 : 27, style: .continuous)
         return ZStack(alignment: .topLeading) {
             if isOpen {
                 // 一开始就按最终大小排好，长的过程里不重排
-                PostPanel(post: post, model: model, isDocked: true) { withAnimation(.smooth(duration: 0.4)) { showsPanel = false } }
+                PostPanel(post: post, model: model, isDocked: true, perform: { item in showsPanel = false; runCommentAction(item) }) { withAnimation(.smooth(duration: 0.4)) { showsPanel = false } }
                     .id(post.id)
                     .frame(width: Self.sideWidth, height: height)
                     .transition(.opacity)
@@ -437,7 +571,7 @@ struct WatchScreen: View {
     private func deck(_ post: Post, in area: CGRect, trailing: CGFloat, holdsControls: Bool, bottom: CGFloat) -> some View {
         VStack(spacing: 0) {
             if holdsControls { controls(post).padding(.horizontal, 16).padding(.top, 14) }
-            PostPanel(post: post, model: model, isDocked: true, bottomGap: bottom) {}
+            PostPanel(post: post, model: model, isDocked: true, bottomGap: bottom, perform: runCommentAction) {}
                 .id(post.id)
         }
         .padding(.trailing, trailing)
@@ -474,51 +608,147 @@ struct WatchScreen: View {
 
     // MARK: 轮盘
 
-    /// 轮盘上的四颗：清晰度（点一下切下一档）、听抖音、保存、不感兴趣
-    private func wheelPetals(_ post: Post) -> [WheelPetal] {
-        let tools = PostTools(post: post, model: model, client: client, router: router)
-        let q = model.pool.clock.pendingQuality ?? model.pool.clock.quality
-        return [
-            // 清晰度松手后单独弹档位（见 wheelEnded），这里不直接动作
-            WheelPetal(icon: "sparkles.tv", title: "清晰度", value: q.title, run: {}),
-            WheelPetal(icon: "headphones", title: "听抖音") { isMain ? router.listen(router.stream) : router.listen(model) },
-            WheelPetal(icon: "square.and.arrow.down", title: "保存", run: tools.save),
-            WheelPetal(icon: "hand.thumbsdown", title: "不感兴趣", run: tools.dislike),
-        ]
+    private func runCommentAction(_ item: WheelRequest) {
+        guard isFront, item.post.id == model.current?.id, item.post.live == nil else { return }
+        wheelPetals(item.post, only: item.action).first?.run()
     }
 
-    private func wheelBegan(_ p: CGPoint, width: CGFloat, full: CGFloat) {
-        guard !isClean, !showsPanel, let post = model.current, !post.isGallery, post.live == nil else { return }
+    private func wheelPetals(_ post: Post, y: CGFloat? = nil, only: WheelAction? = nil) -> [WheelPetal] {
+        let tools = PostTools(post: post, model: model, client: client, router: router)
+        let actions = post.isGallery ? [galleryUp, galleryRight, galleryDown, galleryLeft] : [upAction, rightAction, downAction, leftAction]
+        return (only.map { [$0] } ?? actions).map { action in
+            switch action {
+            case .cover:
+                return WheelPetal(icon: action.icon, title: action.label, run: tools.saveCover)
+            case .shortLink:
+                return WheelPetal(icon: action.icon, title: action.label, run: tools.copyShortLink)
+            case .later:
+                return WheelPetal(icon: action.icon, title: action.label, run: tools.addLater)
+            case .clean:
+                return WheelPetal(icon: action.icon, title: action.label) {
+                    withAnimation(Self.shrink) { isClean = true; showsTools = false; readsAll = false }
+                }
+            case .autoNext:
+                let enabled = model.isSeries || autoNext
+                return WheelPetal(icon: enabled ? "repeat.circle.fill" : "repeat", title: action.label, value: enabled ? "已开启" : "已关闭", active: enabled) {
+                    guard !model.isSeries else { router.say("合集按顺序播放"); return }
+                    autoNext.toggle()
+                    router.say(autoNext ? "已开启自动连播" : "已关闭自动连播")
+                }
+            case .picture:
+                return WheelPetal(icon: action.icon, title: action.label) {
+                    tools.savePicture(at: model.pool.clock.page)
+                }
+            case .movie:
+                return WheelPetal(icon: action.icon, title: action.label) {
+                    guard !makingMovie else { router.say("正在合成视频"); return }
+                    makingMovie = true
+                    Task {
+                        defer { makingMovie = false }
+                        await tools.saveMovie()
+                    }
+                }
+            case .soundtrack:
+                return WheelPetal(icon: action.icon, title: action.title(gallery: post.isGallery)) {
+                    guard !exportingAudio else { router.say("正在提取音频"); return }
+                    exportingAudio = true
+                    Task {
+                        defer { exportingAudio = false }
+                        do { audioFile = try await tools.extractAudio() }
+                        catch { /* 下载通知已显示错误 */ }
+                    }
+                }
+            case .quality:
+                let q = model.pool.clock.pendingQuality ?? model.pool.clock.quality
+                return WheelPetal(icon: action.icon, title: "清晰度", value: q.title) {
+                    guard !post.qualities.isEmpty else { router.say("当前视频没有其他清晰度"); return }
+                    withAnimation(.smooth(duration: 0.2)) { qualityAt = y }
+                }
+            case .listen:
+                return WheelPetal(icon: action.icon, title: "听抖音") { isMain ? router.listen(router.stream) : router.listen(model) }
+            case .comments:
+                return WheelPetal(icon: action.icon, title: "评论") { opened(post) }
+            case .link:
+                return WheelPetal(icon: action.icon, title: "复制链接") {
+                    UIPasteboard.general.url = post.webURL
+                    router.say("已复制链接")
+                }
+            case .collect:
+                let r = Reactions.of(post)
+                return WheelPetal(icon: r.isCollected ? "star.fill" : action.icon, title: r.isCollected ? "取消收藏" : "收藏") {
+                    r.toggleCollect(post, client: client, router: router)
+                }
+            case .save:
+                return WheelPetal(icon: post.isGallery ? "photo.stack" : action.icon, title: post.isGallery ? "保存全部" : "直接保存", run: tools.save)
+            case .dislike:
+                return WheelPetal(icon: action.icon, title: "不感兴趣", run: tools.dislike)
+            case .pip, .audio:
+                let mode: PlaybackMode = action == .pip ? .window : .audio
+                let selected = mode == playbackMode
+                let icon = mode == .window ? (selected ? "pip.exit" : "pip.enter") : (selected ? "speaker.wave.2.fill" : "speaker.slash")
+                return WheelPetal(icon: icon, title: action.rawValue, value: selected ? "已开启" : "已关闭", active: selected) {
+                    playbackMode = playbackMode.toggling(mode)
+                    router.say(selected ? "后台播放已关闭" : "已开启" + mode.rawValue)
+                }
+            case .forward, .recommend, .info, .download:
+                return WheelPetal(icon: action.icon, title: action == .recommend ? "推荐" : action.label) {
+                    let item = WheelRequest(action: action, post: post)
+                    if action == .download || (action == .info && dataStyle == .popup) { popup = item }
+                    else { request = item }
+                }
+            }
+        }
+    }
+
+    private func wheelBegan(_ p: CGPoint, fixed: Bool, width: CGFloat, full: CGFloat) {
+        guard !isClean, !showsPanel, let post = model.current, post.live == nil else { return }
+        heldID = post.id
         // 圆心收一收，让四颗都落在屏幕里
         let edge = VideoWheel.radius + 70
-        wheelPostID = post.id
-        wheelCenter = CGPoint(x: min(max(p.x, edge), width - edge), y: min(max(p.y, edge), full - edge))
+        wheelTouch = p
+        let x = min(edge, width / 2), y = min(edge, full / 2)
+        withAnimation(.spring(duration: 0.23, bounce: 0.18)) {
+            wheelCenter = fixed ? CGPoint(x: width / 2, y: full / 2) :
+                CGPoint(x: min(max(p.x, x), width - x), y: min(max(p.y, y), full - y))
+        }
         wheelMain = nil
     }
 
-    private func wheelMoved(_ p: CGPoint) {
-        guard let c = wheelCenter else { return }
-        wheelMain = VideoWheel.pick(center: c, finger: p)
+    private func copyAt(_ p: CGPoint) -> Bool {
+        guard !isClean, !showsPanel, let post = model.current else { return false }
+        let text: String
+        let note: String
+        if copyCaption, copyFrames[.caption]?.contains(p) == true {
+            text = post.caption
+            note = "已复制发布文案"
+        } else if copyAvatar, copyFrames[.avatar]?.contains(p) == true {
+            guard let url = post.authorPage else { router.say("暂无作者主页链接"); return true }
+            text = url.absoluteString
+            note = "已复制作者主页链接"
+        } else if !folded, copyName, copyFrames[.name]?.contains(p) == true {
+            PostTools(post: post, model: model, client: client, router: router).copyIdentity()
+            return true
+        } else { return false }
+        guard !text.isEmpty else { router.say("暂无可复制内容"); return true }
+        UIPasteboard.general.string = text
+        router.say(note)
+        return true
     }
 
     private func cancelWheel() {
         wheelCenter = nil
         wheelMain = nil
-        wheelPostID = nil
+        heldID = nil
         qualityAt = nil
     }
 
-    private func wheelEnded(_ committed: Bool) {
+    private func wheelEnded() {
         let center = wheelCenter, m = wheelMain
-        let postID = wheelPostID
-        cancelWheel()
-        guard committed, isFront, scenePhase == .active, let post = model.current, post.id == postID, let m else { return }
-        // 清晰度：松手后弹档位条让你选；其余直接执行
-        if m == 0, !post.qualities.isEmpty {
-            withAnimation(.smooth(duration: 0.2)) { qualityAt = center?.y }
-            return
-        }
-        let petals = wheelPetals(post)
+        withAnimation(.easeIn(duration: 0.14)) { wheelCenter = nil }
+        wheelMain = nil
+        defer { heldID = nil }
+        guard isFront, scenePhase == .active, let post = model.current, heldID == post.id, let center, let m else { return }
+        let petals = wheelPetals(post, y: center.y)
         if petals.indices.contains(m) { petals[m].run() }
     }
 
@@ -551,12 +781,37 @@ struct WatchScreen: View {
         return false
     }
 
-    private func like(_ post: Post, at point: CGPoint) {
+    private func doubleTapped(_ post: Post, at point: CGPoint, bounds: CGRect) {
+        guard post.id == model.current?.id else { return }
+        let action = tapLayout.action(full: fullTap, point: point, bounds: bounds,
+                                      left: tapLeft, right: tapRight, top: tapTop, bottom: tapBottom)
         guard post.live == nil else { return }
+        switch action {
+        case .collect:
+            Reactions.of(post).toggleCollect(post, client: client, router: router)
+            return
+        case .download:
+            guard !post.isGallery else { router.say("接口下载仅支持视频"); return }
+            popup = WheelRequest(action: .download, post: post)
+            return
+        case .save:
+            PostTools(post: post, model: model, client: client, router: router).save()
+            return
+        case .like: break
+        case .comment:
+            if isZoomed { model.onUnzoom?() }
+            isZoomed = false
+            isClean = false
+            writes = false
+            opened(post)
+            return
+        }
         guard client.session == .signedIn else { router.showsLogin = true; return }
-        hearts.pop(at: point)
+        let reaction = Reactions.of(post)
+        let next = !reaction.isLiked
+        if next { hearts.pop(at: point) }
         Hearts.buzz()
-        Reactions.of(post).setLike(true, post, client: client, router: router)
+        reaction.setLike(next, post, client: client, router: router)
     }
 
     /// 「全屏观看」：频道栏旁边和单独看时共用
@@ -587,5 +842,82 @@ private struct SheetClosing: UIViewControllerRepresentable {
         }
         /// 这个回调里系统关着动画，下一轮再动
         private func fire() { DispatchQueue.main.async { [action] in action?() } }
+    }
+}
+
+private struct EpisodePanel: View {
+    let post: Post
+    let play: (FeedModel) -> Void
+    @State private var episodes: Paged<Post>
+    @Environment(\.dismiss) private var dismiss
+
+    init(post: Post, play: @escaping (FeedModel) -> Void) {
+        self.post = post
+        self.play = play
+        _episodes = State(initialValue: Paged<Post> { cursor in
+            try await AweClient.shared.episodes(of: post, cursor: cursor)
+        })
+    }
+
+    var body: some View {
+        VStack(spacing: 12) {
+            HStack {
+                Text(post.seriesTitle).font(.headline).lineLimit(2)
+                Spacer()
+                Button { dismiss() } label: { Image(systemName: "xmark").frame(width: 36, height: 36) }
+                    .buttonStyle(.plain).accessibilityLabel("关闭")
+            }
+            if !episodes.items.isEmpty {
+                Button { select(0) } label: {
+                    Label("从头顺序播放", systemImage: "play.fill")
+                        .font(.subheadline.bold()).frame(maxWidth: .infinity).padding(.vertical, 6)
+                }.buttonStyle(.glass)
+            }
+            ScrollView {
+                LazyVStack(spacing: 6) {
+                    ForEach(Array(episodes.items.enumerated()), id: \.element.id) { i, item in
+                        row(item, i)
+                    }
+                    if let error = episodes.error {
+                        Text(error.localizedDescription).font(.footnote)
+                        Button("重新加载") { Task { await episodes.retry() } }.buttonStyle(.glass)
+                    } else if episodes.hasMore {
+                        ProgressView().padding().id(episodes.items.count)
+                            .task { await episodes.loadMore() }
+                    } else if episodes.items.isEmpty {
+                        Text("暂无可播放的分集").foregroundStyle(.secondary)
+                    }
+                }
+            }
+        }
+        .padding(.horizontal, 18).padding(.top, 22)
+    }
+
+    private func row(_ item: Post, _ i: Int) -> some View {
+        let current = item.id == post.id
+        return Button { select(i) } label: {
+            HStack(spacing: 12) {
+                Text("\(i + 1)").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                Text(item.words.isEmpty ? "第 \(i + 1) 集" : item.words)
+                    .font(.subheadline).lineLimit(2).multilineTextAlignment(.leading)
+                Spacer(minLength: 0)
+                if current { Label("当前", systemImage: "waveform").font(.caption.bold()) }
+            }
+            .padding(.horizontal, 12).frame(minHeight: 56)
+            .background(.white.opacity(current ? 0.18 : 0.055), in: .rect(cornerRadius: 14))
+            .contentShape(.rect)
+        }.buttonStyle(.plain)
+    }
+
+    private func select(_ index: Int) {
+        guard episodes.items.indices.contains(index) else { return }
+        let source = post
+        let next = FeedModel(posts: episodes.items, start: index, cursor: episodes.cursor, hasMore: episodes.hasMore) { cursor in
+            let page = try await AweClient.shared.episodes(of: source, cursor: cursor)
+            return (page.items, page.next)
+        }
+        next.isSeries = true
+        next.name = post.seriesTitle
+        play(next)
     }
 }

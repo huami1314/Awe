@@ -8,6 +8,7 @@ struct SearchHome: View {
     let search: (String) -> Void
     /// 点了热榜的一条
     let open: (HotTopic) -> Void
+    let keyboard: SearchKeyboard
     @State private var width: CGFloat = 0
     @Environment(Router.self) private var router
 
@@ -31,7 +32,6 @@ struct SearchHome: View {
                 }
             }
         }
-        .scrollDismissesKeyboard(.immediately)
         .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width = $0 }
     }
 
@@ -40,6 +40,7 @@ struct SearchHome: View {
             VStack(alignment: .leading, spacing: 0, content: content)
                 .padding(.horizontal, 16).padding(.top, 8).padding(.bottom, 24)
         }
+        .modifier(SearchPull(keyboard: keyboard))
     }
 
     @ViewBuilder private var words: some View {
@@ -182,6 +183,7 @@ private struct GuessWords: View {
 private struct HotBoards: View {
     let open: (HotTopic) -> Void
     @Environment(AweClient.self) private var client
+    @Environment(Router.self) private var router
     @State private var board: HotBoard = .hot
     @State private var topics: [HotBoard: [HotTopic]] = [:]
     @State private var hasFailed = false
@@ -219,6 +221,7 @@ private struct HotBoards: View {
         hasFailed = false
         let r = await client.hotTopics(b)
         guard !Task.isCancelled else { return }
+        if b == .hot && !r.isEmpty { router.searchHotTopics = r }
         if r.isEmpty { hasFailed = topics[b] == nil } else { topics[b] = r }
     }
 }

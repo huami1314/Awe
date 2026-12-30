@@ -26,6 +26,7 @@ extension DYDanmaku {
 }
 
 struct DYUser: Codable, Equatable {
+    var handle: String? = nil
     let name: String
     let avatar: String?
     let signature: String
@@ -674,7 +675,7 @@ extension DouyinBridge {
       const item = Array.isArray(raw) ? raw[0] : raw;
       return first(item);
     };
-    const umap = u => u ? ({ name: u.nickname || '', avatar: first(u.avatar_larger) || first(u.avatar_thumb), signature: u.signature || '',
+    const umap = u => u ? ({ handle: [u.unique_id,u.uniqueId,u.short_id,u.shortId].map(x=>String(x || '').trim()).find(x=>x && x !== '0') || null, name: u.nickname || '', avatar: first(u.avatar_larger) || first(u.avatar_thumb), signature: u.signature || '',
       secUid: u.sec_uid || '', uid: u.uid ? String(u.uid) : '', followers: u.follower_count || u.mplatform_followers_count || 0, following: u.following_count || 0,
       likes: u.total_favorited || 0, works: u.aweme_count || 0, ip: u.ip_location || null,
       cover: coverOf(u.cover_url) || coverOf(u.white_cover_url) }) : null;
@@ -690,6 +691,21 @@ extension DouyinBridge {
     const r = await req('GET', '/aweme/v1/web/user/profile/other/?' + q({ sec_user_id: sec, publish_video_strategy_type: '2', personal_center_strategy: '1' }));
     const d = parse(r.t) || {};
     return JSON.stringify({ status: r.s, user: umap(d.user), msg: d.status_msg || null });
+    """#
+
+    func episodes(_ id: String, cursor: String) async throws -> (items: [DYAweme], cursor: String, hasMore: Bool) {
+        try await list(Self.episodeJS, ["mixKey": id, "cursor": cursor])
+    }
+
+    private static let episodeJS = listTail + #"""
+    const r = await req('GET', '/aweme/v1/web/mix/aweme/?' + q({ mix_id: mixKey, cursor, count: 15 }));
+    const d = parse(r.t);
+    if (!d || !Array.isArray(d.aweme_list)) {
+      return pack(r, {status_code: d?.status_code || -1, status_msg: d?.status_msg || '暂时无法读取合集'}, [], cursor, false);
+    }
+    const episodes = d.aweme_list;
+    const nextOffset = Number(cursor) + episodes.length;
+    return pack(r, d, episodes, nextOffset, Number(d.has_more) === 1 && nextOffset > Number(cursor));
     """#
 
     static let postJS = listTail + #"""

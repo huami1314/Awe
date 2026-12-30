@@ -80,7 +80,9 @@ public struct Conversation: Identifiable, Hashable, Sendable, Codable {
     }
 
     static func order(_ a: Conversation, _ b: Conversation) -> Bool {
-        a.isPinned != b.isPinned ? a.isPinned : (a.date ?? .distantPast) > (b.date ?? .distantPast)
+        if a.isPinned != b.isPinned { return a.isPinned }
+        if a.date != b.date { return (a.date ?? .distantPast) > (b.date ?? .distantPast) }
+        return a.id < b.id
     }
 }
 
@@ -106,19 +108,23 @@ public final class Inbox {
     }
     @ObservationIgnored private var local = Local()
     @ObservationIgnored private var running: Task<Void, Never>?
+    @ObservationIgnored private var pendingPins: Set<String> = []
+    @ObservationIgnored private var pinRevision = 0
     @ObservationIgnored private var lastRefresh = Date.distantPast
     private static let file = URL.cachesDirectory.appending(path: "inbox.json")
 
     private init() {
         guard let d = try? Data(contentsOf: Self.file), let l = try? JSONDecoder().decode(Local.self, from: d) else { return }
         local = l
-        conversations = l.list
+        conversations = settle(l.list)
     }
 
     /// 退出或换号：全部清空
     func reset() {
         running?.cancel()
         running = nil
+        pendingPins.removeAll()
+        pinRevision += 1
         local = Local()
         conversations = []
         strangers = []
@@ -145,14 +151,20 @@ public final class Inbox {
     private func load() async {
         let bridge = AweClient.shared.bridge, im = DYNativeIM.shared, generation = AweClient.shared.generation
         do {
+            let revision = pinRevision
             let all = try await im.loadConversations(maxPages: 10)
             guard !Task.isCancelled, generation == AweClient.shared.generation else { return }
             let list = all.filter { !$0.hiddenInMainList }
             let users = await im.users(list.filter { $0.type == 1 }.map { ($0.peerUID, $0.peerSec) }, bridge: bridge)
             guard !Task.isCancelled, generation == AweClient.shared.generation else { return }
-            conversations = settle(list.map { Conversation($0, user: users[String($0.peerUID)], me: im.selfUID) })
-            local.list = conversations
-            save()
+            // 请求可能在置顶提交前启动，旧快照不能覆盖本地已确认的顺序。
+            guard revision == pinRevision, pendingPins.isEmpty else { return }
+            let next = settle(list.map { Conversation($0, user: users[String($0.peerUID)], me: im.selfUID) })
+            if next != conversations {
+                conversations = next
+                local.list = next
+                save()
+            }
             if !hasLoaded { logStreaks(list) }
             hasLoaded = true
             error = nil
@@ -179,7 +191,9 @@ public final class Inbox {
     }
 
     private func settle(_ rows: [Conversation]) -> [Conversation] {
-        rows.compactMap { row in
+        var seen = Set<String>()
+        return rows.compactMap { row -> Conversation? in
+            guard !row.id.isEmpty, seen.insert(row.id).inserted else { return nil }
             if let gone = local.deleted[row.id] {
                 guard let d = row.date, d > gone else { return nil }
                 local.deleted[row.id] = nil
@@ -194,7 +208,12 @@ public final class Inbox {
     private func save() { try? JSONEncoder().encode(local).write(to: Self.file, options: .atomic) }
 
     private func edit(_ id: String, _ change: (inout Conversation) -> Void) {
-        if let i = conversations.firstIndex(where: { $0.id == id }) { change(&conversations[i]); conversations.sort(by: Conversation.order) }
+        if let i = conversations.firstIndex(where: { $0.id == id }) {
+            var next = conversations
+            change(&next[i])
+            if next[i].isPinned != conversations[i].isPinned { next.sort(by: Conversation.order) }
+            if next != conversations { conversations = next }
+        }
         if let i = strangers.firstIndex(where: { $0.id == id }) { change(&strangers[i]) }
         local.list = conversations
         save()
@@ -210,7 +229,24 @@ public final class Inbox {
         Task { try? await DYNativeIM.shared.markRead(c.id, last: last) }
     }
 
-    public func setPinned(_ c: Conversation, _ on: Bool) async throws { try await set(c, { $0.isPinned = on }, { $0.isPinned = !on }, pin: on) }
+    public func setPinned(_ c: Conversation, _ on: Bool, beforeMove: @MainActor () async -> Void = {}) async throws {
+        guard !c.isStranger, conversations.contains(where: { $0.id == c.id && $0.isPinned != on }),
+              pendingPins.insert(c.id).inserted else { return }
+        let generation = AweClient.shared.generation
+        defer {
+            if generation == AweClient.shared.generation {
+                pendingPins.remove(c.id)
+                pinRevision += 1
+            }
+        }
+        do { try await DYNativeIM.shared.setConversationSetting(c.id, pin: on, mute: nil) }
+        catch { throw AweError.from(error) }
+        guard generation == AweClient.shared.generation else { return }
+        await beforeMove()
+        guard generation == AweClient.shared.generation else { return }
+        edit(c.id) { $0.isPinned = on }
+    }
+
     public func setMuted(_ c: Conversation, _ on: Bool) async throws { try await set(c, { $0.isMuted = on }, { $0.isMuted = !on }, mute: on) }
 
     /// 先改界面，服务器没接受再改回来
@@ -429,6 +465,9 @@ public final class Chat {
         rebuild()
     }
 
+    public private(set) var recalledText: [String: String] = [:]
+    public func clearRecalled() { recalledText.removeAll() }
+
     private func merge(_ incoming: [DYIMMessage]) {
         var byID = Dictionary(raw.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
         // 自己刚发的占位，服务器上出现同样内容就换成正式的
@@ -439,7 +478,15 @@ public final class Chat {
                     && (l.type == Self.localImage ? { if case .image = m.body { true } else { false } }() : m.text == l.text)
             }) { byID[k] = nil; images[k] = nil }
         }
-        for m in incoming where m.visible(to: me) { byID[m.id] = m }
+        let keepText = UserDefaults.standard.bool(forKey: "chat.keepReadText")
+        for m in incoming where m.visible(to: me) {
+            if keepText, m.serverID > 0, let earlier = byID[m.id], earlier.sender != me,
+               case .text(let body) = earlier.body, !body.isEmpty,
+               case .system(let notice) = m.body, notice.contains("撤回") {
+                recalledText[m.rowKey] = body
+            }
+            byID[m.id] = m
+        }
         let next = byID.values.sorted { ($0.createdMS, $0.index) < ($1.createdMS, $1.index) }
         guard next != raw else { return }
         raw = next

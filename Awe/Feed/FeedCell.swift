@@ -15,7 +15,32 @@ final class FeedCell: UICollectionViewCell {
     private let zoomer = UIView()
     private let ambient = AmbientView()
     let gallery = GalleryView()
-    private let pauseMark = UIImageView(image: UIImage(systemName: "play.fill"))
+    weak var playbackPool: PlayerPool?
+    private let pauseMark = UIView()
+    private let muteMark = UIView()
+    private let speaker = UIImageView()
+    private func glassMark(_ view: UIView, icon: UIImageView, diameter: CGFloat, points: CGFloat) {
+        view.isUserInteractionEnabled = false
+        view.bounds.size = CGSize(width: diameter, height: diameter)
+        let background = UIVisualEffectView(effect: UIGlassEffect(style: .regular))
+        background.frame = view.bounds
+        background.layer.cornerRadius = diameter / 2
+        background.clipsToBounds = true
+        view.addSubview(background)
+        icon.tintColor = .white
+        icon.preferredSymbolConfiguration = .init(pointSize: points, weight: .semibold)
+        icon.contentMode = .center
+        icon.frame = view.bounds
+        view.addSubview(icon)
+        view.alpha = 0
+    }
+
+    private func refreshSpeaker() {
+        let muted = playbackPool?.playbackMuted == true
+        speaker.image = UIImage(systemName: muted ? "speaker.slash.fill" : "speaker.wave.2.fill")
+        muteMark.accessibilityLabel = muted ? "取消静音" : "静音"
+    }
+
     private(set) var post: Post?
 
     /// 底部被评论面板占掉的高度
@@ -23,17 +48,21 @@ final class FeedCell: UICollectionViewCell {
     /// 左边停着评论面板时，它的右沿在哪。没有就是 0
     var dock: CGFloat = 0 { didSet { if dock != oldValue { setNeedsLayout() } } }
     /// 面板开着时点一下就是关面板，不用等是不是双击
-    var closesOnTap = false { didSet { double.isEnabled = !closesOnTap; poke.isEnabled = !closesOnTap } }
-    /// 只用来让单击等一等，看是不是在戳
+    var closesOnTap = false { didSet { double.isEnabled = !closesOnTap } }
+    private let authorPan = UIPanGestureRecognizer()
+    private var authorStartX: CGFloat = 0
+    private var authorTouchStarted: CFTimeInterval = 0
+    var allowsAuthor: (() -> Bool)?
+    var openAuthor: (() -> Void)?
+    /// 双击与单击互斥
     private let double = UITapGestureRecognizer()
-    private let poke = PokeRecognizer()
     /// 系统栏占掉的边。Duo 外屏上状态栏和标签栏都竖在右边
     var safe = UIEdgeInsets.zero { didSet { if safe != oldValue { setNeedsLayout() } } }
     /// safe.right 里属于系统栏的部分，其余是停在旁边的面板
     var systemRight: CGFloat = 0 { didSet { if systemRight != oldValue { setNeedsLayout() } } }
 
     var onTap: ((CGPoint) -> Void)?
-    var onDoubleTap: ((CGPoint) -> Void)?
+    var onDoubleTap: ((CGPoint, CGRect) -> Void)?
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -46,26 +75,48 @@ final class FeedCell: UICollectionViewCell {
         [cover, video].forEach(canvas.addSubview)
         card.addSubview(canvas)
         [card, gallery].forEach(zoomer.addSubview)
-        [ambient, zoomer, danmaku, pauseMark].forEach(contentView.addSubview)
+        [ambient, zoomer, danmaku, pauseMark, muteMark].forEach(contentView.addSubview)
         video.isUserInteractionEnabled = false
-        pauseMark.tintColor = .white.withAlphaComponent(0.85)
-        pauseMark.preferredSymbolConfiguration = .init(pointSize: 54, weight: .semibold)
-        pauseMark.alpha = 0
+        glassMark(pauseMark, icon: UIImageView(image: UIImage(systemName: "play.fill")), diameter: 72, points: 25)
+        glassMark(muteMark, icon: speaker, diameter: 44, points: 15)
 
+        authorPan.maximumNumberOfTouches = 1
+        authorPan.delegate = self
+        authorPan.addTarget(self, action: #selector(pannedAuthor(_:)))
+        contentView.addGestureRecognizer(authorPan)
         double.numberOfTapsRequired = 2
-        poke.onPoke = { [weak self] at in self.map { $0.onDoubleTap?($0.convert(at, from: nil)) } }
+        double.addTarget(self, action: #selector(doubleTapped(_:)))
         let single = UITapGestureRecognizer(target: self, action: #selector(tapped))
         single.require(toFail: double)
         pinch.addTarget(self, action: #selector(pinched))
         drag.addTarget(self, action: #selector(dragged))
         drag.isEnabled = false
         for g in [pinch, drag] { g.delegate = self }
-        [double, single, poke, pinch, drag].forEach(contentView.addGestureRecognizer)
+        [double, single, pinch, drag].forEach(contentView.addGestureRecognizer)
     }
 
     required init?(coder: NSCoder) { fatalError() }
 
-    @objc private func tapped(_ g: UITapGestureRecognizer) { if closesOnTap || !poke.isBusy { onTap?(g.location(in: self)) } }
+    @objc private func tapped(_ g: UITapGestureRecognizer) {
+        let at = g.location(in: self)
+        if muteMark.alpha > 0.5, muteMark.frame.contains(at), let pool = playbackPool {
+            pool.playbackMuted.toggle()
+            refreshSpeaker()
+        } else if pauseMark.alpha > 0.5, pauseMark.frame.contains(at), !closesOnTap {
+            playbackPool?.resume()
+        } else { onTap?(at) }
+    }
+
+    @objc private func doubleTapped(_ g: UITapGestureRecognizer) {
+        guard g.state == .ended, !closesOnTap else { return }
+        onDoubleTap?(g.location(in: self), bounds)
+    }
+
+    @objc private func pannedAuthor(_ g: UIPanGestureRecognizer) {
+        guard g.state == .ended, allowsAuthor?() == true else { return }
+        let delta = g.translation(in: contentView)
+        if AuthorSwipe.finishes(delta, width: bounds.width) { openAuthor?() }
+    }
 
     func configure(_ p: Post) {
         guard post?.id != p.id else { return }
@@ -92,7 +143,22 @@ final class FeedCell: UICollectionViewCell {
     }
 
     func setPaused(_ on: Bool, animated: Bool = true) {
+        let hide = UserDefaults.standard.bool(forKey: "watch.hideMute")
+        if on {
+            if hide { playbackPool?.playbackMuted = false }
+            refreshSpeaker()
+        }
+        // 图文仍由单击控制播放；两颗居中控件都不参与显示或命中。
+        if post?.isGallery == true {
+            for mark in [pauseMark, muteMark] {
+                mark.layer.removeAllAnimations()
+                mark.alpha = 0
+                mark.transform = .identity
+            }
+            return
+        }
         let change = {
+            self.muteMark.alpha = on && !hide && self.post?.live == nil ? 1 : 0
             self.pauseMark.alpha = on ? 1 : 0
             self.pauseMark.transform = on ? .identity : CGAffineTransform(scaleX: 1.3, y: 1.3)
         }
@@ -137,8 +203,8 @@ final class FeedCell: UICollectionViewCell {
         danmaku.fades = clear < r.width - 1
         // 面板打开后画面很窄，弹幕只会挡住它
         danmaku.alpha = r.width < 240 || isClean ? 0 : 1
-        pauseMark.sizeToFit()
         pauseMark.center = CGPoint(x: dock > 0 && post?.isGallery == false ? r.midX : stage.midX, y: stage.midY)
+        muteMark.center = CGPoint(x: pauseMark.center.x, y: pauseMark.center.y - 74)
     }
 
     // MARK: 放大
@@ -302,7 +368,30 @@ final class FeedCell: UICollectionViewCell {
 }
 
 extension FeedCell: UIGestureRecognizerDelegate {
+    func gestureRecognizer(_ gesture: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+        if gesture === authorPan {
+            authorTouchStarted = CACurrentMediaTime()
+            authorStartX = touch.location(in: contentView).x
+            return AuthorSwipe.atEdge(x: authorStartX, width: contentView.bounds.width - systemRight)
+        }
+        return true
+    }
+
     override func gestureRecognizerShouldBegin(_ g: UIGestureRecognizer) -> Bool {
+        if g === authorPan {
+            guard CACurrentMediaTime() - authorTouchStarted < 0.24, !closesOnTap, !isClean, allowsAuthor?() == true else { return false }
+            return AuthorSwipe.begins(x: authorStartX, width: contentView.bounds.width - systemRight, velocity: authorPan.velocity(in: contentView))
+        }
+        return canBeginZoom(g)
+    }
+
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldBeRequiredToFailBy other: UIGestureRecognizer) -> Bool {
+        guard gestureRecognizer === authorPan, let scroll = other.view as? UIScrollView,
+              other === scroll.panGestureRecognizer else { return false }
+        return scroll.contentSize.width > scroll.bounds.width || scroll.alwaysBounceHorizontal
+    }
+
+    private func canBeginZoom(_ g: UIGestureRecognizer) -> Bool {
         // 往外放大、已放大后继续调、或清屏里往里捏（退出清屏）才接；普通状态往里捏是系统的「缩回首页」，不抢
         (g as? UIPinchGestureRecognizer).map { $0.scale > 1 || drag.isEnabled || (isClean && $0.scale < 1) } ?? true
     }

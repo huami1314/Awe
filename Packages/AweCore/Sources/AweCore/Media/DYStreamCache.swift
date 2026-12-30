@@ -18,6 +18,7 @@ import UIKit
 /// - 划走就停，没看的部分一个字节都不下；看完的自然拼成完整文件，下次离线也能播。
 enum DYVideoQuality: String, CaseIterable, Identifiable {
     case auto
+    case highest
     case p2160 = "2160"
     case p1440 = "1440"
     case p1080 = "1080"
@@ -31,6 +32,7 @@ enum DYVideoQuality: String, CaseIterable, Identifiable {
     var title: String {
         switch self {
         case .auto: "自动"
+        case .highest: "最高原生画质"
         case .p2160: "4K"
         case .p1440: "2K"
         case .p1080: "1080p"
@@ -38,7 +40,7 @@ enum DYVideoQuality: String, CaseIterable, Identifiable {
         case .p540: "540p"
         }
     }
-    var target: Int? { self == .auto ? nil : Int(rawValue) }
+    var target: Int? { self == .highest ? Int.max : Int(rawValue) }
 
     static func stored(cellular: Bool) -> DYVideoQuality {
         UserDefaults.standard.string(forKey: cellular ? cellularKey : wifiKey).flatMap(DYVideoQuality.init(rawValue:)) ?? .auto
@@ -105,7 +107,7 @@ enum DYStream {
             DYVideoCache.touch(item.id)
             return AVURLAsset(url: local)
         }
-        guard enabled else { return DYMedia.asset(remote) }
+        guard enabled else { return DYMedia.asset(DYVideoQuality.choice(for: item)?.url ?? remote) }
         let key = DYStreamStore.shared.register(item, remote: remote)
         let asset = AVURLAsset(url: url(for: key))
         asset.resourceLoader.setDelegate(DYStreamLoader.shared, queue: DYStreamLoader.queue)

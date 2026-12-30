@@ -10,7 +10,7 @@ struct FeedPager: UIViewControllerRepresentable {
     /// 正看着的才播、才算看过。旁边备着的、被别的页面盖住的都不动
     var isFront = true
     var scene = ScenePhase.active
-    /// 清屏：双指放大能停住，回桌面变成小窗
+    var playbackMode: PlaybackMode = .clean
     var isClean = false
     var canZoom = true
     var safe: UIEdgeInsets
@@ -21,7 +21,9 @@ struct FeedPager: UIViewControllerRepresentable {
     var dock: CGFloat = 0
     var closesOnTap = false
     var isScrollEnabled: Bool
-    var onDoubleTap: (Post, CGPoint) -> Void
+    var authorEnabled: Bool
+    var openAuthor: (Post) -> Void
+    var onDoubleTap: (Post, CGPoint, CGRect) -> Void
     /// 位置从画面左上角算起
     var onTap: (Post, CGPoint) -> Bool
     var onSpread: () -> Void = {}
@@ -33,6 +35,8 @@ struct FeedPager: UIViewControllerRepresentable {
     func makeUIViewController(context: Context) -> FeedPagerController { FeedPagerController(model: model, isFront: isFront, scene: scene) }
 
     func updateUIViewController(_ vc: FeedPagerController, context: Context) {
+        vc.authorEnabled = authorEnabled
+        vc.openAuthor = openAuthor
         vc.onDoubleTap = onDoubleTap
         vc.onTap = onTap
         vc.onSpread = onSpread
@@ -40,13 +44,18 @@ struct FeedPager: UIViewControllerRepresentable {
         vc.onExitClean = onExitClean
         vc.topGap = topGap
         vc.canZoom = canZoom
+        vc.playbackMode = playbackMode
         vc.isClean = isClean
         vc.follow(isFront: isFront, scene: scene)
         vc.scrolls = isScrollEnabled
         vc.setSafe(safe, systemRight: systemRight, obstruction: obstruction, dock: dock, closesOnTap: closesOnTap)
     }
 
-    static func dismantleUIViewController(_ vc: FeedPagerController, coordinator: ()) { vc.model.isShown = false; vc.model.pool.stop() }
+    static func dismantleUIViewController(_ vc: FeedPagerController, coordinator: ()) {
+        vc.model.isShown = false
+        if !vc.model.pool.listens { vc.model.pool.setAway(false) }
+        vc.model.pool.stop()
+    }
 }
 
 final class FeedPagerController: UIViewController, UICollectionViewDelegate {
@@ -64,7 +73,9 @@ final class FeedPagerController: UIViewController, UICollectionViewDelegate {
     private var stepping = false
     /// 半屏面板开着：点画面就是关面板
     private var closesOnTap = false
-    var onDoubleTap: ((Post, CGPoint) -> Void)?
+    var authorEnabled = false
+    var openAuthor: ((Post) -> Void)?
+    var onDoubleTap: ((Post, CGPoint, CGRect) -> Void)?
     var onTap: ((Post, CGPoint) -> Bool)?
 
     var onSpread: (() -> Void)?
@@ -82,6 +93,18 @@ final class FeedPagerController: UIViewController, UICollectionViewDelegate {
             if !isClean { isZooming = false }
             aimPiP()
         }
+    }
+    var playbackMode: PlaybackMode = .clean {
+        didSet {
+            guard oldValue != playbackMode else { return }
+            gaveUp = false
+            aimPiP()
+        }
+    }
+    private var wantsWindow: Bool { playbackMode.usesPiP(clean: isClean) }
+    private var wantsSound: Bool {
+        guard playbackMode == .audio, let p = model.current else { return false }
+        return !p.isGallery && p.live == nil
     }
     private let pip = PiP()
     private var isFront: Bool
@@ -111,8 +134,21 @@ final class FeedPagerController: UIViewController, UICollectionViewDelegate {
         let was = scene
         isFront = front
         scene = now
-        if now == .active { waiting?.cancel(); gaveUp = false; if pip.isOpen { model.pool.matchPlayer(); pip.comeBack() } }
-        if now == .background, was != .background, isClean, front {
+        aimPiP()
+        if !model.pool.listens {
+            model.pool.setAway(front && wantsSound && now == .background, feedAudio: true)
+        }
+        if now == .active {
+            waiting?.cancel()
+            gaveUp = false
+            if pip.isOpen { model.pool.matchPlayer(); pip.comeBack() }
+            if was != .active, front, isActive, collection != nil, !collection.isDragging, !collection.isDecelerating {
+                jump(to: model.index)
+                if let id = model.current?.id { attach(id) }
+                aimPiP()
+            }
+        }
+        if now == .background, was != .background, wantsWindow, front {
             // 系统设置里关了自动小窗就不会开，这时要停下来，不能只剩声音在后台放
             waiting = Task { [weak self] in
                 try? await Task.sleep(for: .seconds(1.5))
@@ -125,7 +161,7 @@ final class FeedPagerController: UIViewController, UICollectionViewDelegate {
     }
 
     private func refresh() {
-        let holds = isClean && !gaveUp && pipLayer != nil
+        let holds = wantsSound || (wantsWindow && !gaveUp && (pip.isOpen || pipLayer != nil))
         let on = isFront && (scene == .active || holds)
         guard on != isActive else { return }
         isActive = on
@@ -141,7 +177,7 @@ final class FeedPagerController: UIViewController, UICollectionViewDelegate {
         return cells.object(forKey: p.id as NSString)?.video.current
     }
 
-    private func aimPiP() { pip.follow(isClean && isFront ? pipLayer : nil) }
+    private func aimPiP() { pip.follow(wantsWindow && isFront ? pipLayer : nil) }
 
     override func viewDidLoad() {
         super.viewDidLoad()
@@ -170,13 +206,20 @@ final class FeedPagerController: UIViewController, UICollectionViewDelegate {
             self.cells.setObject(cell, forKey: id as NSString)
             cell.safe = self.safe
             cell.systemRight = self.systemRight
+            cell.playbackPool = self.model.pool
             cell.configure(post)
             cell.topGap = self.topGap
             cell.onTap = { [weak self] at in
                 guard let self, self.onTap?(post, at) != true else { return }
                 self.model.pool.togglePause()
             }
-            cell.onDoubleTap = { [weak self] in self?.onDoubleTap?(post, $0) }
+            cell.allowsAuthor = { [weak self] in
+                guard let self, self.authorEnabled, self.isFront, self.isActive, self.model.current?.id == post.id,
+                      !self.isZooming, post.live == nil else { return false }
+                return !post.isGallery || AuthorSwipe.allowsPage(self.model.pool.clock.page, count: self.model.pool.clock.pageCount)
+            }
+            cell.openAuthor = { [weak self] in self?.openAuthor?(post) }
+            cell.onDoubleTap = { [weak self] in self?.onDoubleTap?(post, $0, $1) }
             cell.isClean = self.isClean
             cell.canZoom = self.canZoom
             cell.onSpread = { [weak self] in self?.isZooming = true; self?.onSpread?() }
@@ -248,10 +291,22 @@ final class FeedPagerController: UIViewController, UICollectionViewDelegate {
     /// 当前这条放完了。开了自动播放、正看着、不在清屏/小窗里，就翻下一条；否则返回 false 让它循环
     private func advanceOnEnd() -> Bool {
         // 小窗里默认续播：划不了，只能自动往下
-        if pip.isOpen { return advanceInPiP() }
-        guard AutoPlay.on, isActive, isFront, scene == .active, !isClean else { return false }
+        guard model.selectingSeries == nil else { return false }
+        let continuous = model.isSeries || AutoPlay.on
+        if pip.isOpen || (isFront && scene == .background && wantsSound && continuous) { return advanceInPiP() }
+        guard continuous, isActive, isFront, scene == .active, (!isClean || model.isSeries), !collection.isDragging, !collection.isDecelerating else { return false }
         let next = model.index + 1
-        guard model.posts.indices.contains(next) else { if model.hasMore { Task { await model.loadMore() } }; return false }
+        guard model.posts.indices.contains(next) else {
+            if model.hasMore {
+                Task { [weak self] in
+                    guard let self else { return }
+                    await model.loadMore()
+                    if model.isSeries, isActive, isFront, scene == .active, model.index + 1 == next,
+                       model.posts.indices.contains(next) { step(1) }
+                }
+            }
+            return false
+        }
         return step(1)
     }
 

@@ -22,14 +22,16 @@ public struct Author: Hashable, Sendable, Identifiable {
 
 /// 一档清晰度。`auto` 按网络和设置挑，其余是这条视频真有的档位。
 public enum Quality: Hashable, Sendable {
+    case highest
     case auto
     case lines(Int)
 
     public var title: String {
         switch self {
         case .auto: "自动"
-        case .lines(2160): "4K"
-        case .lines(1440): "2K"
+        case .highest: "最高原生画质"
+        case .lines(2160): "4K (2160p)"
+        case .lines(1440): "2K (1440p)"
         case .lines(let n): "\(n)p"
         }
     }
@@ -39,6 +41,11 @@ public struct Post: Identifiable, Hashable, Sendable {
     let raw: DYAweme
     /// 互动标记所属的会话。磁盘缓存没有可靠的账号信息。
     public let sessionGeneration: Int?
+    public var seriesID: String? {
+        guard let id = raw.mixID, !id.isEmpty, id != "0" else { return nil }
+        return id
+    }
+    public var seriesTitle: String { raw.mixName?.isEmpty == false ? raw.mixName ?? "合集" : "合集" }
 
     init(_ raw: DYAweme, sessionGeneration: Int? = nil) {
         self.raw = raw
@@ -83,6 +90,19 @@ public struct Post: Identifiable, Hashable, Sendable {
     public var likes: Int { raw.stats.digg }
     public var comments: Int { raw.stats.comment }
     public var collects: Int { raw.stats.collect }
+    public var shortShare: String? { raw.shortShare }
+    public var authorPage: URL? {
+        guard let key = author.secUid else { return nil }
+        return URL(string: "https://www.douyin.com/user/")?.appendingPathComponent(key)
+    }
+    public var accountUID: String? { raw.author.uid }
+    public var accountHandle: String? {
+        guard let s = raw.author.handle?.trimmingCharacters(in: .whitespacesAndNewlines), !s.isEmpty, s != "0" else { return nil }
+        return s
+    }
+    public var recommendCount: Int? { raw.stats.recommend.flatMap { $0 >= 0 ? $0 : nil } }
+    public var downloadCount: Int? { raw.stats.download.flatMap { $0 >= 0 ? $0 : nil } }
+    public var playCount: Int? { raw.stats.play.flatMap { $0 >= 0 ? $0 : nil } }
     public var shares: Int { raw.stats.share }
     public var isLiked: Bool { (raw.userDigged ?? 0) > 0 }
     public var isCollected: Bool { (raw.isCollect ?? 0) > 0 }
@@ -149,7 +169,10 @@ public struct Profile: Hashable, Sendable {
     public let place: String?
     public let cover: URL?
 
+    public let accountHandle: String?
+
     init(_ u: DYUser) {
+        accountHandle = u.handle
         cover = u.cover.flatMap(URL.init(string:))
         author = Author(.init(name: u.name, avatar: u.avatar, secUid: u.secUid, uid: u.uid))
         signature = u.signature

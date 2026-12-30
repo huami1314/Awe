@@ -2,7 +2,7 @@
 import AVKit
 import AweCore
 
-/// 清屏看视频时回桌面，画面缩成系统的小窗接着放。只在清屏里开着，退出清屏就是普通的回桌面
+/// 由播放页根据后台模式决定是否绑定当前视频。
 @MainActor
 final class PiP: NSObject, @MainActor AVPictureInPictureControllerDelegate {
     private var controller: AVPictureInPictureController?

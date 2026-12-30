@@ -8,11 +8,37 @@ struct AweApp: App {
     @State private var client = AweClient.shared
     @State private var router = Router()
 
-    init() { AweClient.logLaunch("init") }
+    @AppStorage("content.typeface") private var typeface = ""
+    @AppStorage("content.useTypeface") private var useTypeface = false
+    @State private var clearing = UserDefaults.standard.bool(forKey: "storage.onLaunch")
+
+    init() {
+        let prefs = UserDefaults.standard
+        if prefs.object(forKey: "tap.full") == nil {
+            let old = prefs.bool(forKey: "watch.comments")
+            prefs.set((old ? TapAction.comment : .like).rawValue, forKey: "tap.full")
+            if !old { prefs.set(TapLayout.full.rawValue, forKey: "tap.layout") }
+        }
+        LocalTypeface.restore()
+        AweClient.logLaunch("init")
+    }
 
     var body: some Scene {
         WindowGroup {
-            RootView()
+            Group {
+                if clearing {
+                    ProgressView("正在清除视频缓存")
+                        .task {
+                            await Task.detached { AweClient.clearCache() }.value
+                            clearing = false
+                        }
+                } else if FeedSource.current == .app && client.session == .unknown {
+                    ProgressView("正在确认登录状态")
+                } else {
+                    RootView()
+                }
+            }
+                .environment(\.font, useTypeface && !typeface.isEmpty ? Font.custom(typeface, size: 17, relativeTo: .body) : nil)
                 .environment(client)
                 .environment(router)
                 #if DEBUG
@@ -48,6 +74,7 @@ enum Route: Hashable {
     case feed
     /// 全屏看一条流。命名空间是它从哪面墙上放大出来的
     case watch(FeedModel, Namespace.ID)
+    case series(FeedModel)
     /// 直播间，后两个是它从哪儿放大出来的
     case live(LiveRoom, String, Namespace.ID)
     case post(String)
@@ -56,12 +83,14 @@ enum Route: Hashable {
     case chat(Conversation)
     case update(Updater.Release)
     case search, me, messages, notices, strangers, settings
+    case topic(String)
 }
 
 /// 整个 app 只有一个导航栈：底下是作品墙，启动时直接停在视频上
 @MainActor
 @Observable
 final class Router {
+    @ObservationIgnored let libraryStore = LibraryStore()
     let recommended = FeedModel.recommended(.shared)
     let following = FeedModel.following(.shared)
     let nearby = FeedModel.nearby(.shared)
@@ -69,6 +98,7 @@ final class Router {
     var stream = StreamOrder.shared.first
     /// 搜索页的词和笔记，进进出出都留着，要换由用户点
     var guesses: [Guess] = []
+    var searchHotTopics: [HotTopic] = []
     let notes = Paged<Post>(PostStore.notes.load()) { try await AweClient.shared.notes($0) }
     @ObservationIgnored private var hasStocked = false
     /// 给下次打开备一批新的，到时候直接就有，又不和这次重样
@@ -118,7 +148,7 @@ final class Router {
     func open(_ r: Route) { if path.last != r { path.append(r) } }
     /// 看视频和直播时，盖上来的东西也用深色
     var isImmersive: Bool {
-        switch path.last { case .feed, .watch, .live, .post, .listen: true; default: false }
+        switch path.last { case .feed, .watch, .series, .live, .post, .listen: true; default: false }
     }
     /// 把一条流当歌单听。没给名字的是首页那几条流
     func listen(_ model: FeedModel) { listen(.list(model, model.name)) }
@@ -164,20 +194,28 @@ struct RootView: View {
         .hostsLogin()
         .preferredColorScheme(Appearance(rawValue: appearance)?.scheme)
         .overlay(alignment: .top) {
-            if let text = router.notice {
+            VStack(spacing: 6) {
+                DownloadBanner()
+                if let text = router.notice {
                 Text(text)
                     .font(.subheadline)
                     .multilineTextAlignment(.center)
                     .padding(.horizontal, 18).padding(.vertical, 11)
                     .glassEffect(.regular, in: .capsule)
-                    .padding(.horizontal, 24).padding(.top, 8)
                     .transition(.move(edge: .top).combined(with: .opacity))
-                    .allowsHitTesting(false)
+                }
             }
+            .padding(.horizontal, 24).padding(.top, 8)
+            .allowsHitTesting(false)
         }
         .animation(.smooth(duration: 0.3), value: router.notice)
         .onChange(of: client.generation) {
+            router.libraryStore.clear()
             router.following.reset()
+            if FeedSource.current == .app {
+                Resume.clear()
+                router.recommended.reset()
+            }
             Task { await router.recommended.renew() }
         }
         .onAppear { AweClient.logLaunch("root") }
@@ -202,6 +240,8 @@ struct RootView: View {
             let model = router.model(router.stream)
             WatchScreen(model: model, isFront: router.path.last == route, isMain: true)
                 .navigationTransition(.zoom(sourceID: router.fromPill ? "pill" : model.current?.id ?? "", in: wall))
+        case .series(let model):
+            WatchScreen(model: model, isFront: router.path.last == route)
         case .watch(let model, let from):
             WatchScreen(model: model, isFront: router.path.last == route)
                 .navigationTransition(.zoom(sourceID: model.current?.id ?? "", in: from))
@@ -210,6 +250,7 @@ struct RootView: View {
         case .post(let id): SinglePostScreen(id: id, isFront: router.path.last == route)
         case .author(let a): AuthorScreen(author: a).page()
         case .search: SearchScreen().page()
+        case .topic(let tag): SearchScreen(initialTopic: tag).page()
         case .me: MeScreen().page()
         case .messages: MessagesScreen().page()
         case .notices: NoticesScreen().page()

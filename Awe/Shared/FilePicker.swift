@@ -14,7 +14,7 @@ struct FilePicker: UIViewRepresentable {
         func documentPicker(_ c: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
             guard let url = urls.first else { return }
             defer { try? FileManager.default.removeItem(at: url) }
-            picked((try? Data(contentsOf: url)) ?? Data())
+            picked((try? Data(contentsOf: url, options: .mappedIfSafe)) ?? Data())
         }
     }
 

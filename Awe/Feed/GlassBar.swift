@@ -20,6 +20,7 @@ struct GlassBar: View {
     var clean: Clean?
     /// 外面已经有玻璃了（宽屏上和面板共用一块），自己就不再垫
     var hasGlass = true
+    var folded = false
     /// 按住倍速时已经滑到锁定的位置
     var locksSpeed = false
     @Binding var scrub: Double?
@@ -28,6 +29,9 @@ struct GlassBar: View {
     let open: () -> Void
     @Environment(AweClient.self) private var client
     @Environment(Router.self) private var router
+    @AppStorage("watch.published") private var publishedStyle = PublishedStyle.relative
+    @AppStorage("watch.hideMute") private var hideMute = false
+    @AppStorage("watch.counts") private var counts = true
     @State private var from: Double = 0
     @State private var heart = CGRect.zero
     @State private var axis: Axis?
@@ -54,15 +58,42 @@ struct GlassBar: View {
                     .transition(.blurReplace)
             } else {
                 HStack(spacing: 11) {
-                    Button { router.open(.author(post.author)) } label: { Avatar(url: post.author.avatar, size: 36) }
+                    Button { router.open(.author(post.author)) } label: { Avatar(url: post.author.avatar, size: 36).copySpot(.avatar) }
                         .buttonStyle(.plain)
                         .accessibilityLabel("\(post.author.name)的主页")
                     VStack(alignment: .leading, spacing: 1) {
-                        Text(post.author.name).font(.callout.weight(.semibold))
-                        PostMeta(post: post).font(.caption).foregroundStyle(.white.opacity(0.65))
+                        HStack(alignment: .firstTextBaseline, spacing: 5) {
+                            Text(post.author.name).contentFont(16, fallback: .callout.weight(.semibold))
+                                .frame(minWidth: 28, alignment: .leading).copySpot(.name)
+                            if let date = post.published, post.live == nil, publishedStyle != .hidden {
+                                PublishedLabel(date: date, style: publishedStyle).foregroundStyle(.white.opacity(0.7))
+                                    .layoutPriority(1)
+                            }
+                        }
+                        if counts, post.live == nil {
+                            EngagementLine(likes: r.likes, saves: r.collects, shares: post.shares, collected: r.isCollected)
+                        } else {
+                            PostMeta(post: post).font(.caption).foregroundStyle(.white.opacity(0.65))
+                        }
                     }
                     .lineLimit(1)
                     .frame(maxWidth: .infinity, alignment: .leading)
+                    if canScrub, post.seriesID != nil {
+                        Button { model.selectingSeries = post } label: {
+                            Group {
+                                if width >= 370 && model.pool.rate == 1 {
+                                    Text("合集").font(.caption2.bold())
+                                } else {
+                                    Image(systemName: "rectangle.stack.fill").font(.caption)
+                                }
+                            }
+                            .padding(.horizontal, 7).frame(height: 24)
+                            .background(.white.opacity(0.16), in: .capsule)
+                            .frame(minWidth: 40, minHeight: 44).contentShape(.rect)
+                        }
+                        .buttonStyle(.plain).padding(.horizontal, -5)
+                        .accessibilityLabel("查看合集，" + post.seriesTitle)
+                    }
                     if canScrub { PlayedTime(clock: model.pool.clock).padding(.trailing, -6) }
                     if canFlip { PageCount(clock: model.pool.clock).padding(.trailing, -6) }
                     // 锁定的倍速要能点回正常，和能不能拖进度无关（短视频 canScrub=false 时也得有，否则锁了就回不去）
@@ -92,6 +123,18 @@ struct GlassBar: View {
                         .accessibilityValue(r.likes.short)
                         .accessibilityAddTraits(r.isLiked ? .isSelected : [])
                     }
+                    if post.isGallery && !hideMute {
+                        Button { model.pool.playbackMuted.toggle() } label: {
+                            Image(systemName: model.pool.playbackMuted ? "speaker.slash.fill" : "speaker.wave.2.fill")
+                                .font(.system(size: 16, weight: .medium))
+                                .contentTransition(.symbolEffect(.replace))
+                                .frame(width: 44, height: 44)
+                                .contentShape(.circle)
+                        }
+                        .buttonStyle(.plain)
+                        .padding(.leading, -11)
+                        .accessibilityLabel(model.pool.playbackMuted ? "取消静音" : "静音")
+                    }
                 }
                 .id(post.id)
                 .transition(.blurReplace)
@@ -100,7 +143,7 @@ struct GlassBar: View {
         .foregroundStyle(.white)
         .padding(.leading, clean == nil ? 9 : 0).padding(.trailing, clean == nil ? 4 : 0)
         .frame(height: isCompact || clean != nil ? 44 : 54)
-        .background { if canScrub, clean?.isZoomed != true { BarFill(clock: model.pool.clock, scrub: scrub) } }
+        .background { if canScrub, clean?.isZoomed != true { BarFill(clock: model.pool.clock, scrub: scrub).opacity(folded ? 0 : 1) } }
         .clipShape(.capsule)
         .contentShape(.capsule)
         .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width = max($0, 1) }
@@ -183,6 +226,7 @@ private struct CleanKey: ButtonStyle {
 struct PostMeta: View {
     let post: Post
     var declares = false
+    var timeStyle: CommentTimeStyle? = nil
     @State private var place: String?
     var body: some View {
         Text(parts.joined(separator: " · "))
@@ -196,7 +240,10 @@ struct PostMeta: View {
 
     private var parts: [String] {
         if let live = post.live { return [live.viewers.isEmpty ? "直播中" : "\(live.viewers)人在看"] }
-        return [post.published?.relative, Places.known(post) ?? place, declares ? post.declaration : nil].compactMap { $0 }
+        let time = timeStyle.flatMap { style in
+            post.published.map { style.formatted($0) }
+        }
+        return [time, Places.known(post) ?? place, declares ? post.declaration : nil].compactMap { $0 }
     }
 }
 
@@ -252,7 +299,7 @@ struct OverlayText: View {
     init(_ text: String) { self.text = text }
     var body: some View {
         RichText(text, size: 20)
-            .font(.callout)
+            .contentFont(16, fallback: .callout)
             .lineSpacing(3)
             .foregroundStyle(.white)
             .shadow(color: .black.opacity(0.45), radius: 1.5)
@@ -273,7 +320,7 @@ struct CaptionText: View {
 
     var body: some View {
         OverlayText(post.words)
-            .lineLimit(isOpen ? 14 : post.isGallery ? 2 : 4)
+            .lineLimit(isOpen ? 14 : post.isGallery ? 2 : 4).copySpot(.caption)
             .onGeometryChange(for: CGRect.self) { $0.frame(in: .named("watch")) } action: { shown = $0; update() }
             .background(alignment: .top) {
                 OverlayText(post.words).fixedSize(horizontal: false, vertical: true).hidden()

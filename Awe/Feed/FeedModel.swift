@@ -34,6 +34,8 @@ final class FeedModel: Hashable {
 
     /// 宽屏上打开就带着正文和评论，看图文笔记用
     @ObservationIgnored var opensDetail = false
+    @ObservationIgnored var isSeries = false
+    var selectingSeries: Post?
 
     /// 这条流叫什么，听的时候写在上面
     @ObservationIgnored var name = "这一条"
@@ -200,7 +202,17 @@ final class FeedModel: Hashable {
         loading = true
         let mine = epoch
         defer { if mine == epoch { loading = false } }
-        guard let r = try? await fetch(cursor), mine == epoch else { return }
+        let r: ([Post], String?)
+        do {
+            r = try await fetch(cursor)
+        } catch AweError.needsLogin {
+            if mine == epoch, resumes, FeedSource.current == .app {
+                reset()
+                phase = .needsLogin
+            }
+            return
+        } catch { return }
+        guard mine == epoch else { return }
         var seen = Set(posts.map(\.id))
         posts += r.0.filter { seen.insert($0.id).inserted }
         hasMore = r.1 != nil && !r.0.isEmpty
@@ -237,7 +249,7 @@ final class FeedModel: Hashable {
         guard current != nil else { return }
         pool.prepare(near: (near ?? [index + 1, index - 1]).filter(posts.indices.contains).map { posts[$0] })
         Places.prepare(Array(posts.dropFirst(index + 1).prefix(2)))
-        if resumes { Resume.save(Array(posts.dropFirst(index + 1).filter { !Seen.contains($0) }.prefix(4))) }
+        if resumes, FeedSource.current == .web { Resume.save(Array(posts.dropFirst(index + 1).filter { !Seen.contains($0) }.prefix(4))) }
         if posts.count - index <= 5 { Task { await loadMore() } }
     }
 

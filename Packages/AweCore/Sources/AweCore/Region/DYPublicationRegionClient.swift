@@ -34,6 +34,8 @@ actor DYPublicationRegionClient {
         let city: String?
         let country: String?
         let validResponse: Bool
+        var plays: Int? = nil
+        var share: String? = nil
     }
     private struct Entry: Codable {
         let id: String
@@ -149,6 +151,19 @@ actor DYPublicationRegionClient {
             return decode(data, matching: id)
         } catch { return empty }
     }
+    // 地区可以缓存几天，播放量不复用这份磁盘缓存，只在用户打开数据时补查。
+    func shareText(_ id: String) async -> String? {
+        guard Self.validID(id), !Task.isCancelled else { return nil }
+        if let task = pending[id] { return await task.value.share }
+        return await Self.fetch(id, session: session).share
+    }
+
+    func currentPlays(_ id: String) async -> Int? {
+        guard Self.validID(id), !Task.isCancelled else { return nil }
+        if let task = pending[id] { return await task.value.plays }
+        return await Self.fetch(id, session: session).plays
+    }
+
     nonisolated static func decode(_ data: Data, matching id: String) -> Result {
         let empty = Result(city: nil, country: nil, validResponse: false)
         guard validID(id), data.count <= maximumBytes,
@@ -159,19 +174,26 @@ actor DYPublicationRegionClient {
         }
         // A malformed country must not become a missing country and accept a domestic code.
         let country = work.region.map { value in value.utf8.count <= 2 ? value : "?" }
-        return .init(city: city, country: country, validResponse: true)
+        return .init(city: city, country: country, validResponse: true, plays: work.plays, share: work.share)
     }
     private struct Response: Decodable { let status_code: Int?; let aweme_list: [Work]? }
     private struct Work: Decodable {
         let aweme_id: String?; let city: String?; let region: String?
-        enum CodingKeys: String, CodingKey { case aweme_id, city, region }
+        let plays: Int?
+        let share: String?
+        struct Share: Decodable { let share_url: String?; let share_desc: String?; let share_title: String? }
+        enum CodingKeys: String, CodingKey { case aweme_id, city, region, statistics, share_info, share_url }
         init(from decoder: Decoder) throws {
             let container = try decoder.container(keyedBy: CodingKeys.self)
             func text(_ key: CodingKeys) -> String? {
                 (try? container.decode(String.self, forKey: key))
                     ?? (try? container.decode(Int64.self, forKey: key)).map(String.init)
             }
+            let info = try? container.decode(Share.self, forKey: .share_info)
+            share = [text(.share_url), info?.share_url, info?.share_desc, info?.share_title]
+                .compactMap { $0 }.first { $0.contains("https://v.douyin.com/") }
             aweme_id = text(.aweme_id); city = text(.city)
+            plays = (try? container.decode(WorkStatistics.self, forKey: .statistics))?.plays
             region = text(.region) ?? (container.contains(.region) && (try? container.decodeNil(forKey: .region)) == false ? "?" : nil)
         }
     }

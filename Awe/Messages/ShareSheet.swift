@@ -5,6 +5,8 @@ import SwiftUI
 /// 分享：可以选好几个最近聊过的人一起发，也可以一下发给上次那些人；或者拷贝链接、用系统分享
 struct ShareSheet: View {
     let post: Post
+    var recommending = false
+    var forwarding = false
     @Environment(AweClient.self) private var client
     @Environment(Router.self) private var router
     @Environment(\.dismiss) private var dismiss
@@ -22,22 +24,32 @@ struct ShareSheet: View {
     @FocusState private var typing: Bool
 
     var body: some View {
-        let people = Inbox.shared.conversations
+        let people = Inbox.shared.conversations.filter { !forwarding || (!$0.isGroup && !$0.isStranger) }
         ScrollView {
             VStack(spacing: 22) {
-                HStack(spacing: 12) {
-                    Button { UIPasteboard.general.url = post.webURL; finish("链接已拷贝") } label: { pill("拷贝链接", "link") }
-                    ShareLink(item: post.webURL) { pill("更多", "square.and.arrow.up") }
+                if forwarding {
+                    Label("转发给好友", systemImage: "person.2.fill").contentFont(17, fallback: .headline)
+                    Text("可多选好友，一次发送。下次可直接发给上次选择的好友。").contentFont(13, fallback: .footnote).foregroundStyle(.secondary)
+                } else if recommending {
+                    VStack(spacing: 6) {
+                        Label("推荐给好友", systemImage: "paperplane.fill").contentFont(17, fallback: .headline)
+                        Text("通过私信发送给所选好友，不发布到朋友推荐流。").contentFont(13, fallback: .footnote).foregroundStyle(.secondary)
+                    }
+                } else {
+                    HStack(spacing: 12) {
+                        Button { UIPasteboard.general.url = post.webURL; finish("链接已拷贝") } label: { pill("拷贝链接", "link") }
+                        ShareLink(item: post.webURL) { pill("更多", "square.and.arrow.up") }
+                    }
+                    .buttonStyle(.plain)
                 }
-                .buttonStyle(.plain)
                 if client.session != .signedIn {
-                    Button("登录后可发给好友") { router.showsLogin = true }.font(.subheadline).foregroundStyle(.secondary).padding(.vertical, 24)
+                    Button("登录后可发给好友") { router.showsLogin = true }.contentFont(15, fallback: .subheadline).foregroundStyle(.secondary).padding(.vertical, 24)
                 } else if people.isEmpty {
                     Group { if Inbox.shared.hasLoaded { Text(Inbox.shared.error ?? "暂无最近联系人").foregroundStyle(.secondary) } else { ProgressView() } }.padding(.vertical, 24)
                 } else {
-                    if !last.isEmpty { again(last) }
+                    if !last.isEmpty, !forwarding || last.allSatisfy({ !$0.isGroup && !$0.isStranger }) { again(last) }
                     LazyVGrid(columns: [GridItem(.adaptive(minimum: 72), spacing: 8)], spacing: 16) {
-                        ForEach(people.prefix(40)) { c in
+                        ForEach(forwarding ? people : Array(people.prefix(40))) { c in
                             Button { withAnimation(.snappy(duration: 0.22)) { problem = nil; if let i = index(c) { chosen.remove(at: i) } else { chosen.append(c) } } } label: { person(c) }.buttonStyle(.plain)
                                 .accessibilityAddTraits(index(c) != nil ? .isSelected : [])
                         }
@@ -69,7 +81,7 @@ struct ShareSheet: View {
     }
 
     private func pill(_ text: String, _ symbol: String) -> some View {
-        Label(text, systemImage: symbol).font(.subheadline.weight(.medium))
+        Label(text, systemImage: symbol).contentFont(15, fallback: .subheadline.weight(.medium))
             .frame(maxWidth: .infinity, minHeight: 48)
             .background(.primary.opacity(0.1), in: .capsule).contentShape(.capsule)
     }
@@ -81,12 +93,12 @@ struct ShareSheet: View {
                 ForEach(last.prefix(3)) { c in Avatar(url: c.avatar, size: 40).padding(2).background(.page, in: .circle) }
             }
             VStack(alignment: .leading, spacing: 1) {
-                Text("上次分享").font(.caption).foregroundStyle(.secondary)
-                Text(Self.names(last)).font(.subheadline.weight(.medium)).lineLimit(1)
+                Text("上次分享").contentFont(12, fallback: .caption).foregroundStyle(.secondary)
+                Text(Self.names(last)).contentFont(15, fallback: .subheadline.weight(.medium)).lineLimit(1)
             }
             Spacer(minLength: 0)
             Button(last.count > 1 ? "一起发送" : "发送") { send(last) }
-                .font(.subheadline.weight(.semibold)).buttonStyle(.bordered).buttonBorderShape(.capsule).foregroundStyle(.primary)
+                .contentFont(15, fallback: .subheadline.weight(.semibold)).buttonStyle(.bordered).buttonBorderShape(.capsule).foregroundStyle(.primary)
                 .allowsHitTesting(steps.isEmpty)
         }
     }
@@ -96,7 +108,7 @@ struct ShareSheet: View {
     /// 底下一条：先是留言和发送，发出去以后变成进度
     private var bar: some View {
         VStack(alignment: .leading, spacing: 8) {
-            if let problem { Text(problem).font(.footnote).foregroundStyle(.secondary).padding(.horizontal, 6).transition(.opacity) }
+            if let problem { Text(problem).contentFont(13, fallback: .footnote).foregroundStyle(.secondary).padding(.horizontal, 6).transition(.opacity) }
             HStack(spacing: 8) {
                 Group {
                     if steps.isEmpty {
@@ -137,7 +149,7 @@ struct ShareSheet: View {
                             .contentTransition(.symbolEffect(.replace)).transition(.scale.combined(with: .opacity))
                     }
                 }
-            Text(c.name).font(.caption).lineLimit(1).foregroundStyle(isOn ? .primary : .secondary)
+            Text(c.name).contentFont(12, fallback: .caption).lineLimit(1).foregroundStyle(isOn ? .primary : .secondary)
         }
         .frame(maxWidth: .infinity)
         .contentShape(.rect)
@@ -154,7 +166,7 @@ struct ShareSheet: View {
 
     /// 面板留着，一个个打勾，全发完自己收起来。中途关掉也会接着发，发完在外面说一声
     private func send(_ list: [Conversation]) {
-        guard Features.sendingEnabled else { router.say(Features.sendingNote); return }
+        guard client.session == .signedIn else { router.showsLogin = true; return }
         guard !list.isEmpty, !isSending else { return }
         typing = false
         let note = note, post = post, router = router

@@ -8,6 +8,7 @@ struct CardWall: View {
     let posts: [Post]
     let shelf: Shelf
     let zoom: Namespace.ID
+    var searchDates = false
     let open: (Int) -> Void
     let loadMore: () async -> Void
     @State private var width: CGFloat = 0
@@ -20,7 +21,7 @@ struct CardWall: View {
         let top = CGFloat(step) * Self.grid
         Board(height: shelf.height) {
             ForEach(shelf.places.filter { $0.frame.maxY > top - 600 && $0.frame.minY < top + 1700 }) { p in
-                PostCard(post: p.post, zoom: zoom) { open(p.index) }
+                PostCard(post: p.post, zoom: zoom, searchDates: searchDates) { open(p.index) }
                     .layoutValue(key: Spot.self, value: p.frame)
                     // 要来的不够多，数目一变会再要
                     .task(id: posts.count) { if p.index >= posts.count - 6 { Task { await loadMore() } } }
@@ -87,6 +88,7 @@ private struct Board: Layout {
 private struct PostCard: View {
     let post: Post
     let zoom: Namespace.ID
+    let searchDates: Bool
     let open: () -> Void
 
     /// 竖的最多 3:4，横的不裁成竖的
@@ -114,7 +116,7 @@ private struct PostCard: View {
                         }
                     }
                     .matchedTransitionSource(id: post.id, in: zoom) { $0.clipShape(.rect(cornerRadius: CardFoot.radius)) }
-                CardFoot(title: post.words, author: post.author, symbol: "heart", count: post.likes.short)
+                CardFoot(title: post.words, author: post.author, symbol: "heart", count: post.likes.short, published: searchDates ? post.published : nil)
             }
             .card()
         }
@@ -130,6 +132,8 @@ struct CardFoot: View {
     let symbol: String
     let count: String
     var lines = 2
+    var published: Date? = nil
+    @AppStorage("search.published") private var timeStyle = PublishedStyle.relative
     static let inset: CGFloat = 8, radius: CGFloat = 6, spacing: CGFloat = 7
     private static var byline: CGFloat { max(ceil(UIFont.preferredFont(forTextStyle: .caption1).lineHeight), 18) }
 
@@ -140,13 +144,21 @@ struct CardFoot: View {
     var body: some View {
         VStack(alignment: .leading, spacing: Self.spacing) {
             if !title.isEmpty {
-                RichText(title, size: 17).font(.subheadline.weight(.medium)).lineLimit(lines).multilineTextAlignment(.leading)
+                RichText(title, size: 17).contentFont(15, fallback: .subheadline.weight(.medium)).lineLimit(lines).multilineTextAlignment(.leading)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
             HStack(spacing: 5) {
                 Avatar(url: author.avatar, size: 18)
-                Text(author.name).lineLimit(1)
-                Spacer(minLength: 4)
+                Text(author.name).lineLimit(1).minimumScaleFactor(0.82)
+                if let published, timeStyle != .hidden {
+                    if timeStyle == .relative {
+                        PublishedLabel(date: published, style: .relative).layoutPriority(1)
+                    } else {
+                        Text(published, format: .dateTime.year(.twoDigits).month(.twoDigits).day(.twoDigits))
+                            .font(.caption2).lineLimit(1).monospacedDigit().minimumScaleFactor(0.8).layoutPriority(1)
+                    }
+                }
+                Spacer(minLength: 0)
                 if !count.isEmpty {
                     Image(systemName: symbol).imageScale(.medium)
                     Text(count).monospacedDigit().lineLimit(1).fixedSize()

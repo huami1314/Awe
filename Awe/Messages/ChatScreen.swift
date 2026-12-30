@@ -10,6 +10,17 @@ struct ChatScreen: View {
     @Environment(AweClient.self) private var client
     @Environment(Router.self) private var router
     @State private var tries = 0
+    @AppStorage("chat.keepReadText") private var keepText = false
+    @AppStorage("chat.keepOpened") private var keepOpened = false
+    @AppStorage("chat.flame") private var flame = true
+    @AppStorage("chat.greeting") private var greeting = "🔥"
+    @State private var confirmFlame = false
+    @State private var opened: [Picture] = []
+    @State private var history = false
+    private var flameText: String {
+        let value = greeting.trimmingCharacters(in: .whitespacesAndNewlines)
+        return value.isEmpty ? "🔥" : value
+    }
 
     private struct Picture: Identifiable { let id: String; let url: URL?; let key: String; let data: Data? }
 
@@ -30,7 +41,7 @@ struct ChatScreen: View {
                 ForEach(Array(list.enumerated()), id: \.element.id) { i, m in
                     let before = i > 0 ? list[i - 1] : nil
                     let breaks = before.map { m.date.timeIntervalSince($0.date) > 300 } ?? true
-                    if breaks { Text(m.date.moment).font(.caption).foregroundStyle(.secondary).padding(.top, i == 0 ? 8 : 20).padding(.bottom, 10) }
+                    if breaks { Text(m.date.moment).contentFont(12, fallback: .caption).foregroundStyle(.secondary).padding(.top, i == 0 ? 8 : 20).padding(.bottom, 10) }
                     // 同一个人连着说的挨在一起
                     let follows = !breaks && before?.isMine == m.isMine && before?.sender == m.sender && before?.isSystem == false
                     row(m, showsSender: chat.conversation.isGroup && !m.isMine && !follows, leads: !follows)
@@ -71,8 +82,20 @@ struct ChatScreen: View {
             // 名字旁边带着火花，和列表里一样
             ToolbarItem(placement: .title) {
                 HStack(spacing: 6) {
-                    Text(chat.conversation.name).font(.headline).lineLimit(1)
+                    Text(chat.conversation.name).contentFont(17, fallback: .headline).lineLimit(1)
                     if let s = chat.conversation.streak { StreakBadge(streak: s) }
+                }
+            }
+            if keepOpened && !opened.isEmpty {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("已查看图片", systemImage: "photo.stack") { history = true }
+                }
+            }
+            if flame && !chat.conversation.isGroup && !chat.conversation.isStranger {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("续火花", systemImage: "flame.fill") { confirmFlame = true }
+                        .tint(.orange)
+                        .disabled(chat.messages.contains { $0.isMine && $0.state == .sending })
                 }
             }
             if let peer = chat.conversation.peer {
@@ -81,19 +104,58 @@ struct ChatScreen: View {
         }
         .onChange(of: draft.isFocused) { _, on in if on { chat.composeBegan() } }
         .task(id: "\(tries)|\(client.generation)") { await chat.run() }
-        .fullScreenCover(item: $picture) { PictureViewer(url: $0.url, key: $0.key, data: $0.data) }
+        .alert("给「\(chat.conversation.name)」续火花", isPresented: $confirmFlame) {
+            Button("取消", role: .cancel) {}
+            Button("发送") {
+                guard client.session == .signedIn else { router.showsLogin = true; return }
+                chat.send(flameText)
+            }
+        } message: { Text(flameText) }
+        .fullScreenCover(item: $picture) { item in
+            PictureViewer(url: item.url, key: item.key, data: item.data) { image in
+                guard keepOpened, item.data == nil, let bytes = image.jpegData(compressionQuality: 0.9) else { return }
+                opened.removeAll { $0.id == item.id }
+                opened.insert(Picture(id: item.id, url: nil, key: "", data: bytes), at: 0)
+                opened = Array(opened.prefix(5))
+            }
+        }
+        .sheet(isPresented: $history) {
+            NavigationStack {
+                TabView {
+                    ForEach(opened) { item in
+                        if let data = item.data, let image = UIImage(data: data) {
+                            Image(uiImage: image).resizable().scaledToFit().padding()
+                        }
+                    }
+                }.tabViewStyle(.page)
+                .navigationTitle("本次聊天已查看图片")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar { ToolbarItem(placement: .confirmationAction) { Button("完成") { history = false } } }
+            }
+        }
+        .onChange(of: keepOpened) { if !keepOpened { opened = [] } }
+        .onChange(of: client.generation) { opened = []; chat.clearRecalled(); confirmFlame = false }
+        .onDisappear {
+            if picture == nil && !history { opened = []; chat.clearRecalled() }
+        }
     }
 
     @ViewBuilder private func row(_ m: ChatMessage, showsSender: Bool, leads: Bool) -> some View {
         if case .system(let text) = m.body {
-            Text(text).font(.caption).foregroundStyle(.secondary).multilineTextAlignment(.center).padding(.vertical, 6).padding(.horizontal, 24)
+            VStack(spacing: 5) {
+                Text(text).contentFont(12, fallback: .caption).foregroundStyle(.secondary)
+                if keepText, let old = chat.recalledText[m.id] {
+                    Text(old).contentFont(16, fallback: .callout).textSelection(.enabled)
+                        .padding(10).background(.thinMaterial, in: .rect(cornerRadius: 14))
+                }
+            }.multilineTextAlignment(.center).padding(.vertical, 6).padding(.horizontal, 24)
         } else {
             HStack(alignment: .bottom, spacing: 8) {
                 if m.isMine { Spacer(minLength: 56); status(m) }
                 // 对方的消息带头像；同一个人连着说，只有第一条有，后面留空位对齐
                 else { avatar(m, show: leads) }
                 VStack(alignment: .leading, spacing: 3) {
-                    if showsSender, let s = m.sender { Text(s.name).font(.caption).foregroundStyle(.secondary).padding(.leading, 2) }
+                    if showsSender, let s = m.sender { Text(s.name).contentFont(12, fallback: .caption).foregroundStyle(.secondary).padding(.leading, 2) }
                     bubble(m)
                         .contextMenu {
                             if case .text(let t) = m.body { Button("拷贝", systemImage: "doc.on.doc") { UIPasteboard.general.string = t } }
@@ -129,7 +191,7 @@ struct ChatScreen: View {
         case .failed:
             Button("重新发送", systemImage: "exclamationmark.circle.fill") { if Features.sendingEnabled { chat.retry(m) } else { router.say(Features.sendingNote) } }
                 .labelStyle(.iconOnly).foregroundStyle(.red).buttonStyle(.plain).frame(width: 32, height: 40)
-        case .unconfirmed: Text("未确认").font(.caption2).foregroundStyle(.secondary).padding(.bottom, 12)
+        case .unconfirmed: Text("未确认").contentFont(11, fallback: .caption2).foregroundStyle(.secondary).padding(.bottom, 12)
         case .sent: EmptyView()
         }
     }
@@ -159,7 +221,7 @@ struct ChatScreen: View {
                         .frame(width: w, height: min(w / min(max(aspect, 0.5625), 2), 250))
                         .overlay { Image(systemName: "play.fill").font(.title2).foregroundStyle(.white).shadow(color: .black.opacity(0.4), radius: 6) }
                         .clipShape(.rect(cornerRadius: 20))
-                    if !title.isEmpty { Text(title).font(.footnote).foregroundStyle(.secondary).lineLimit(2).padding(.horizontal, 6).frame(width: w, alignment: .leading) }
+                    if !title.isEmpty { Text(title).contentFont(13, fallback: .footnote).foregroundStyle(.secondary).lineLimit(2).padding(.horizontal, 6).frame(width: w, alignment: .leading) }
                 }
                 .contentShape(.rect)
             }
@@ -169,7 +231,7 @@ struct ChatScreen: View {
     }
 
     private func words(_ t: String, _ mine: Bool) -> some View {
-        RichText(t, size: 21).font(.body)
+        RichText(t, size: 21).contentFont(17, fallback: .body)
             .foregroundStyle(mine ? .page : .primary)
             .padding(.horizontal, 14).padding(.vertical, 9)
             .background(mine ? .ink : .primary.opacity(0.08), in: .rect(cornerRadius: 20, style: .continuous))

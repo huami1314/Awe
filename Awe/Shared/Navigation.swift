@@ -60,12 +60,12 @@ final class Paged<Item: Identifiable & Sendable> {
     }
 
     /// 换一批。新的来了才换掉旧的，中间不空着
-    func refresh() async {
+    func refresh(allowEmpty: Bool = false) async {
         guard !isLoading else { return }
         let request = generation
         isLoading = true
         defer { if request == generation { isLoading = false } }
-        guard let p = try? await fetch(nil), request == generation, !p.items.isEmpty else { return }
+        guard let p = try? await fetch(nil), request == generation, allowEmpty || !p.items.isEmpty else { return }
         var seen = Set<Item.ID>()
         let fresh = p.items.filter { seen.insert($0.id).inserted }
         withAnimation(.smooth(duration: 0.3)) { items = fresh }
@@ -125,7 +125,7 @@ struct PostGrid: View {
     var body: some View {
         Group {
             if style == .covers { covers } else {
-                CardWall(posts: list.items, shelf: shelf, zoom: zoom, open: open) { await list.loadMore() }
+                CardWall(posts: list.items, shelf: shelf, zoom: zoom, searchDates: style == .cards, open: open) { await list.loadMore() }
                     .task { if style == .notes, !list.hasLoaded { await list.loadMore() } }
             }
         }

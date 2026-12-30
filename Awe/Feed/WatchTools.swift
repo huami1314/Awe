@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-only
 import AweCore
 import SwiftUI
+import AVFoundation
+import Photos
 
-/// 看视频时角上那颗按钮里的工具：搜索，和这条作品的播放设置
+/// 侧栏只放导航和刷新，作品操作在评论区的更多菜单。
 struct WatchTools: View {
     let model: FeedModel
     /// 四条主要的流：没有返回键，回首页和「我」放在这里
@@ -13,7 +15,6 @@ struct WatchTools: View {
     let opensUp: Bool
     @Binding var isOpen: Bool
     let onShow: (Bool) -> Void
-    @Environment(AweClient.self) private var client
     @Environment(Router.self) private var router
 
     var body: some View { ToolStrip(items: items, press: press, namesOnRight: namesOnRight, room: room, opensUp: opensUp, isOpen: $isOpen, onShow: onShow) }
@@ -26,15 +27,6 @@ struct WatchTools: View {
         // 数据流没有下拉刷新，换一批放这里
         let refresh = ToolItem(title: "刷新", symbol: "arrow.clockwise", action: .run { Task { await model.reload() } })
         let head = isMain ? [refresh, home, me, search] : [search]
-        guard let post = model.current, post.live == nil else { return head + [settings] }
-
-        let tools = PostTools(post: post, model: model, client: client, router: router)
-        if post.isGallery {
-            return head + [
-                    ToolItem(title: "保存", symbol: "square.and.arrow.down", action: .run(tools.save)),
-                    ToolItem(title: "不感兴趣", symbol: "hand.thumbsdown", action: .run(tools.dislike)), settings]
-        }
-        // 视频的那些（听抖音、倍速、清晰度、保存、不感兴趣）挪到长按画面的轮盘里了，工具只留导航
         return head + [settings]
     }
 }
@@ -51,9 +43,142 @@ struct PostTools {
     var rates: [Float] { Set([0.5, 0.75, 1, 1.25, 1.5, 2, 3, model.pool.rate]).sorted() }
 
     func save() {
-        router.say("正在保存")
+        PhotoSaver.start(post)
+    }
+
+    func saveCover() {
+        guard let job = DownloadJob("保存封面", key: "cover-" + post.id) else { return }
         Task {
-            do { try await PhotoSaver.save(post); router.say("已保存到相册") } catch { router.handle(error) }
+            do {
+                guard await PHPhotoLibrary.requestAuthorization(for: .addOnly) == .authorized else {
+                    throw AweError.failed("请在设置中允许添加照片")
+                }
+                let data = try await client.coverBytes(post, progress: job.transfer("下载封面"))
+                job.stage("保存封面")
+                guard let jpeg = UIImage(data: data)?.jpegData(compressionQuality: 0.98) else {
+                    throw AweError.failed("无法读取封面")
+                }
+                try await PHPhotoLibrary.shared().performChanges {
+                    PHAssetCreationRequest.forAsset().addResource(with: .photo, data: jpeg, options: nil)
+                }
+                job.finish("封面已保存到相册")
+            } catch { job.fail(error) }
+        }
+    }
+
+    func copyShortLink() {
+        let stamp = UIPasteboard.general.changeCount
+        Task {
+            var short = ShortShare.extract(post.shortShare)
+            if short == nil {
+                router.say("正在查询作品短链")
+                if let detail = try? await client.post(post.id), detail.id == post.id {
+                    short = ShortShare.extract(detail.shortShare)
+                }
+            }
+            if short == nil { short = ShortShare.extract(await client.supplementaryShare(post)) }
+            guard stamp == UIPasteboard.general.changeCount else { return }
+            guard let short else { router.say("未返回短链，可在抖音分享页复制链接"); return }
+            UIPasteboard.general.string = short
+            router.say("已复制短链")
+        }
+    }
+
+    func copyIdentity() {
+        let stamp = UIPasteboard.general.changeCount
+        Task {
+            var handle = post.accountHandle
+            if handle == nil {
+                router.say("正在查询抖音号")
+                if let profile = try? await client.profile(post.author), profile.author.id == post.author.id {
+                    handle = profile.accountHandle
+                }
+                if handle == nil, let detail = try? await client.post(post.id), detail.id == post.id {
+                    handle = detail.accountHandle
+                    if handle == nil, detail.author.id != post.author.id,
+                       let profile = try? await client.profile(detail.author), profile.author.id == detail.author.id {
+                        handle = profile.accountHandle
+                    }
+                }
+            }
+            guard stamp == UIPasteboard.general.changeCount else { return }
+            UIPasteboard.general.string = post.author.name + (handle.map { "\n抖音号：" + $0 } ?? "")
+            router.say(handle == nil ? "作者资料未返回抖音号，已复制昵称" : "已复制昵称与抖音号")
+        }
+    }
+
+    func addLater() {
+        guard client.session == .signedIn else { router.showsLogin = true; return }
+        Task {
+            do { try await client.watchLater(post); router.say("已加入稍后再看") }
+            catch { router.handle(error) }
+        }
+    }
+
+    func savePicture(at index: Int) {
+        guard let job = DownloadJob("保存图片", key: "picture-" + post.id) else { return }
+        Task {
+            do {
+                try await PhotoSaver.saveGallery(post, at: index, job: job)
+                job.finish("已保存第 \(index + 1) 张图片")
+            } catch { job.fail(error) }
+        }
+    }
+
+    private func authorizePhotos() async throws {
+        guard await PHPhotoLibrary.requestAuthorization(for: .addOnly) == .authorized else {
+            throw AweError.failed("请在设置中允许添加照片")
+        }
+    }
+
+    func saveMovie() async {
+        guard let job = DownloadJob("准备合成", key: "movie-" + post.id) else { return }
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        do {
+            try await authorizePhotos()
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            var images: [URL] = []
+            for index in post.images.indices {
+                images.append(try await client.galleryMedia(post, image: index, folder: folder,
+                    progress: job.transfer("下载素材 \(index + 1)/\(post.images.count)")))
+            }
+            let music = try? await client.galleryMedia(post, image: nil, folder: folder, progress: job.transfer("下载配乐"))
+            job.stage("正在合成图文视频")
+            let result = try await GalleryMovie.make(images: images, music: music, folder: folder)
+            try await PHPhotoLibrary.shared().performChanges {
+                PHAssetCreationRequest.forAsset().addResource(with: .video, fileURL: result.url, options: nil)
+            }
+            job.finish(result.hasSound ? "合成视频已保存到相册" : "无可用配乐，已保存静音视频")
+        } catch { job.fail(error) }
+    }
+
+    func extractAudio() async throws -> AudioFile {
+        guard let job = DownloadJob("提取音频", key: "audio-" + post.id) else { throw AweError.failed("音频下载中") }
+        let file = AudioFile()
+        do {
+            try FileManager.default.createDirectory(at: file.folder, withIntermediateDirectories: true)
+            let url: URL
+            if post.isGallery {
+                url = try await client.galleryMedia(post, image: nil, folder: file.folder, progress: job.transfer("下载配乐"))
+            } else {
+                let media = try await client.download(post, progress: job.transfer("下载音频素材"))
+                guard media.isVideo, let first = media.files.first else { throw AweError.failed("该作品没有视频音轨") }
+                url = first
+            }
+            job.stage("正在导出音频")
+            let asset = AVURLAsset(url: url)
+            let tracks = try await asset.loadTracks(withMediaType: .audio)
+            guard !tracks.isEmpty, let exporter = AVAssetExportSession(asset: asset, presetName: AVAssetExportPresetAppleM4A) else {
+                throw AweError.failed("没有可导出的音轨")
+            }
+            try await exporter.export(to: file.url, as: .m4a)
+            job.finish("音频已就绪")
+            return file
+        } catch {
+            job.fail(error)
+            file.remove()
+            throw error
         }
     }
 
@@ -62,4 +187,19 @@ struct PostTools {
         model.remove(post)
         Task { do { try await client.notInterested(post); router.say("将减少推荐此类内容") } catch { router.handle(error) } }
     }
+}
+
+struct AudioFile: Identifiable {
+    let id = UUID()
+    var folder: URL { FileManager.default.temporaryDirectory.appendingPathComponent(id.uuidString) }
+    var url: URL { folder.appendingPathComponent("作品音频.m4a") }
+    func remove() { try? FileManager.default.removeItem(at: folder) }
+}
+
+struct AudioExport: UIViewControllerRepresentable {
+    let file: AudioFile
+    func makeUIViewController(context: Context) -> UIDocumentPickerViewController {
+        UIDocumentPickerViewController(forExporting: [file.url], asCopy: true)
+    }
+    func updateUIViewController(_ vc: UIDocumentPickerViewController, context: Context) {}
 }

@@ -67,32 +67,13 @@ enum AppFeed {
 public enum FeedSource: String, CaseIterable, Sendable {
     case app, web
     public static var current: FeedSource {
-        get { UserDefaults.standard.string(forKey: "feed.source").flatMap(FeedSource.init) ?? .web }
+        get {
+            let saved = UserDefaults.standard.string(forKey: "feed.source")
+            // 兼容第一版定制包中的「账号短视频」。
+            if saved == "portrait" { return .app }
+            return saved.flatMap(FeedSource.init) ?? .web
+        }
         set { UserDefaults.standard.set(newValue.rawValue, forKey: "feed.source") }
-    }
-}
-
-/// 推荐：抖音 App 首页那条流，竖屏短视频为主。网页的推荐一半是十分钟以上的横屏长视频。
-/// 匿名的，不按账号的喜好推。里面的直播卡片没有拉流地址，不要
-enum HomeFeed {
-    /// 比这更长的不要
-    static let longest = 180.0
-    /// 用浏览器的 UA 会返回空的
-    private static let agent = "Aweme 41.6.0 rv:416000 (iPhone; iOS 26.0; zh_CN) Cronet"
-    @MainActor private static var round = 0
-
-    static func posts() async throws -> [DYAweme] {
-        let r = await MainActor.run { round += 1; return round }
-        let (data, _) = try await AppFeed.get("/aweme/v1/feed/", round: r, ["type": "0", "version_name": "41.6.0"], agent: agent)
-        let body = """
-        const list = (parse(raw) || {}).aweme_list || [];
-        return JSON.stringify(list.filter(a => a && a.aweme_id && a.video && a.aweme_type !== 101 && !a.is_ads && !a.raw_ad_data).map(mapA));
-        """
-        guard let json = await AppFeed.tidy(data, body) else { throw DYError.bad("推荐没有返回内容") }
-        let all = try JSONDecoder().decode([DYAweme].self, from: Data(json.utf8))
-        let items = all.filter { $0.duration <= longest }
-        DYLiveModel.log("DDHOME round=\(r) 作品=\(all.count) 留下=\(items.count) \(data.count / 1024)KB")
-        return items
     }
 }
 

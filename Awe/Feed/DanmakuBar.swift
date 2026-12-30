@@ -84,7 +84,7 @@ private struct LaneStepper: View {
 }
 
 /// 取色器选任意颜色，旁边两个特殊项：随机（一条一色）、彩虹（渐变）
-private struct DanmakuColors: View {
+struct DanmakuColors: View {
     let settings: DanmakuSettings
     var body: some View {
         HStack(spacing: 14) {
