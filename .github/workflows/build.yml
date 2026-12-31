@@ -65,7 +65,7 @@ jobs:
           if-no-files-found: error
 
   release:
-    if: github.ref_type == 'tag' || github.ref == 'refs/heads/main'
+    if: github.ref_type == 'tag'
     needs: build
     runs-on: ubuntu-latest
     permissions:
@@ -79,9 +79,6 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          version=$(sed -n 's/.*MARKETING_VERSION: "\(.*\)"/\1/p' project.yml)
-          tag="v$version"
-          if gh release view "$tag" >/dev/null 2>&1; then echo "$tag 已发布，跳过"; exit 0; fi
-          awk -v v="## $version" '$0 == v {on=1; next} /^## /{on=0} on' CHANGELOG.md > notes.md
-          [ -s notes.md ] || { echo "::error::CHANGELOG.md 里没有 $version"; exit 1; }
-          gh release create "$tag" Awe.ipa --title "$tag" --notes-file notes.md --target "$GITHUB_SHA"
+          awk -v v="## ${GITHUB_REF_NAME#v}" '$0 == v {on=1; next} /^## / {on=0} on' CHANGELOG.md > notes.md
+          [ -s notes.md ] || { echo "::error::CHANGELOG.md 里没有 ${GITHUB_REF_NAME#v}"; exit 1; }
+          gh release create "$GITHUB_REF_NAME" Awe.ipa --title "$GITHUB_REF_NAME" --notes-file notes.md --verify-tag
