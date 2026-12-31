@@ -79,6 +79,6 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          awk -v v="## ${GITHUB_REF_NAME#v}" '$0 == v {on=1; next} /^## / {on=0} on' CHANGELOG.md > notes.md
+          awk -v v="## ${GITHUB_REF_NAME#v}" '$0 == v {on=1; next} /^## /{on=0} on' CHANGELOG.md > notes.md
           [ -s notes.md ] || { echo "::error::CHANGELOG.md 里没有 ${GITHUB_REF_NAME#v}"; exit 1; }
           gh release create "$GITHUB_REF_NAME" Awe.ipa --title "$GITHUB_REF_NAME" --notes-file notes.md --verify-tag
