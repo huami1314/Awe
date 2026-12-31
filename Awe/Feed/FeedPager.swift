@@ -12,6 +12,8 @@ struct FeedPager: UIViewControllerRepresentable {
     var scene = ScenePhase.active
     /// 清屏：双指放大能停住，回桌面变成小窗
     var isClean = false
+    /// 完全沉浸：界面全隐藏，双指点按或捏回退出，自动连播保持
+    var isImmersive = false
     var canZoom = true
     var safe: UIEdgeInsets
     /// 右边属于系统栏的宽度，safe.right 里可能还含旁边的面板
@@ -25,6 +27,7 @@ struct FeedPager: UIViewControllerRepresentable {
     /// 位置从画面左上角算起
     var onTap: (Post, CGPoint) -> Bool
     var onSpread: () -> Void = {}
+    var onTwoTap: () -> Void = {}
     var onZoom: (Bool) -> Void = { _ in }
     var onExitClean: () -> Void = {}
     /// 顶部频道栏占的高度，弹幕往下让开
@@ -36,6 +39,8 @@ struct FeedPager: UIViewControllerRepresentable {
         vc.onDoubleTap = onDoubleTap
         vc.onTap = onTap
         vc.onSpread = onSpread
+        vc.onTwoTap = onTwoTap
+        vc.isImmersive = isImmersive
         vc.onZoom = onZoom
         vc.onExitClean = onExitClean
         vc.topGap = topGap
@@ -68,6 +73,10 @@ final class FeedPagerController: UIViewController, UICollectionViewDelegate {
     var onTap: ((Post, CGPoint) -> Bool)?
 
     var onSpread: (() -> Void)?
+    var onTwoTap: (() -> Void)?
+    var isImmersive = false {
+        didSet { if isImmersive != oldValue { eachCell { $0.isImmersive = isImmersive } } }
+    }
     var onZoom: ((Bool) -> Void)?
     var onExitClean: (() -> Void)?
     var topGap: CGFloat = 0 { didSet { if topGap != oldValue { eachCell { $0.topGap = topGap } } } }
@@ -178,6 +187,8 @@ final class FeedPagerController: UIViewController, UICollectionViewDelegate {
             }
             cell.onDoubleTap = { [weak self] in self?.onDoubleTap?(post, $0) }
             cell.isClean = self.isClean
+            cell.isImmersive = self.isImmersive
+            cell.onTwoTap = { [weak self] in self?.onTwoTap?() }
             cell.canZoom = self.canZoom
             cell.onSpread = { [weak self] in self?.isZooming = true; self?.onSpread?() }
             cell.onZoom = { [weak self] on in self?.isZooming = on; self?.onZoom?(on) }
@@ -249,7 +260,7 @@ final class FeedPagerController: UIViewController, UICollectionViewDelegate {
     private func advanceOnEnd() -> Bool {
         // 小窗里默认续播：划不了，只能自动往下
         if pip.isOpen { return advanceInPiP() }
-        guard AutoPlay.on, isActive, isFront, scene == .active, !isClean else { return false }
+        guard AutoPlay.on, isActive, isFront, scene == .active, !isClean || isImmersive else { return false }
         let next = model.index + 1
         guard model.posts.indices.contains(next) else { if model.hasMore { Task { await model.loadMore() } }; return false }
         return step(1)
@@ -338,10 +349,11 @@ final class FeedPagerController: UIViewController, UICollectionViewDelegate {
     }
 }
 
-/// 自动连播：设置里的开关，看视频时一条放完翻下一条
+/// 自动连播：设置里的开关，看视频时一条放完翻下一条。默认开，
+/// 明确关过的人（键已存在）保持关
 enum AutoPlay {
     static var on: Bool {
-        get { UserDefaults.standard.bool(forKey: "play.autonext") }
+        get { UserDefaults.standard.object(forKey: "play.autonext") as? Bool ?? true }
         set { UserDefaults.standard.set(newValue, forKey: "play.autonext") }
     }
 }
