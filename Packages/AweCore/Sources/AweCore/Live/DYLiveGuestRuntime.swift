@@ -22,6 +22,7 @@ final class DYLiveGuestRuntime {
     private var preparedGen = -1
     private var resolvedRooms: [String: (room: LiveRoom, at: Date)] = [:]
     private let roomTTL: TimeInterval = 120
+    private var resolving: [String: Task<LiveRoom?, Never>] = [:]
 
     private init() {
         store = WKWebsiteDataStore.nonPersistent()
@@ -31,6 +32,8 @@ final class DYLiveGuestRuntime {
         generation += 1
         preparedGen = -1
         resolvedRooms.removeAll()
+        for task in resolving.values { task.cancel() }
+        resolving.removeAll()
         bridge?.disposePage()
         bridge = nil
         if resetStore {
@@ -82,9 +85,20 @@ final class DYLiveGuestRuntime {
     /// 游客身份解析直播间：使用游客数据仓里的隐藏 live.douyin.com 网页签名
     func resolve(webRid: String, refresh: Bool = false) async -> LiveRoom? {
         if !refresh, let hit = resolvedRooms[webRid], Date.now.timeIntervalSince(hit.at) < roomTTL { return hit.room }
+        guard !webRid.isEmpty else { return nil }
+        if let task = resolving[webRid] { return await task.value }
+        let gen = generation
+        let task = Task { await self.fetchRoom(webRid) }
+        resolving[webRid] = task
+        defer { if generation == gen { resolving[webRid] = nil } }
+        return await task.value
+    }
+
+    private func fetchRoom(_ webRid: String) async -> LiveRoom? {
         await warmUp()
-        guard let bridge else { return nil }
+        guard !Task.isCancelled, let bridge else { return nil }
         let r = await bridge.fetchRoomDetail(webRid: webRid)
+        guard !Task.isCancelled else { return nil }
         guard let first = r.items.first else {
             DYLiveModel.log("DDGUESTLIVE resolve outcome=\(r.kind.rawValue)")
             return nil

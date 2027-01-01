@@ -28,7 +28,7 @@ public final class PlaybackClock {
 public protocol PlayerSurface: AnyObject {
     func show(_ player: AVPlayer?)
     /// 直播不经过 AVPlayer，直接给一层画面
-    func show(live layer: CALayer)
+    func show(live layer: CALayer, size: CGSize?)
 }
 
 /// 固定三个播放器轮流用：上一条、当前条、下一条。刷再多也不新建，内存不涨。
@@ -88,25 +88,80 @@ public final class PlayerPool {
     @ObservationIgnored private var switching: Task<Void, Never>?
     @ObservationIgnored private var stalled: Task<Void, Never>?
     /// 流里的直播：同时只连当前这一间
-    @ObservationIgnored private lazy var live = LivePlayer()
+    @ObservationIgnored private lazy var live: LivePlayer = {
+        let player = LivePlayer()
+        player.onSize = { [weak self, weak player] size in
+            guard let self, let player, !self.liveHandedOff else { return }
+            self.liveSurface?.show(live: player.layer, size: size)
+        }
+        return player
+    }()
     @ObservationIgnored private var liveHandedOff = false
     @ObservationIgnored private weak var liveSurface: PlayerSurface?
     @ObservationIgnored private var tuning: Task<Void, Never>?
+    @ObservationIgnored private var previewMonitor: Task<Void, Never>?
     private var previewIdentity: LiveIdentity { LiveGuest.shared.defaultIdentity(session: AweClient.shared.session) }
+
+    public var endedLiveID: String? { live.endedRoomID }
+    public var failedLiveID: String? { live.error == nil ? nil : live.roomID }
 
     private func tune(_ room: LiveRoom?) {
         guard !liveHandedOff else { return }
-        if let room, live.isActive(for: room.id, identity: previewIdentity) { return }
+        previewMonitor?.cancel()
+        previewMonitor = nil
+        if let room, live.isActive(for: room.id, identity: previewIdentity) {
+            monitorPreview(room)
+            return
+        }
         tuning?.cancel()
         tuning = nil
         live.close()
-        guard let room else { return }
+        guard let room, room.id != endedLiveID else { return }
+        startPreview(room, refresh: false)
+        monitorPreview(room)
+    }
+
+    private func startPreview(_ room: LiveRoom, refresh: Bool) {
+        tuning?.cancel()
         tuning = Task { [weak self] in
-            // 只是划过去的不连
-            try? await Task.sleep(for: .milliseconds(250))
-            if !Task.isCancelled, let self, !self.suspended, !self.liveHandedOff {
-                await self.live.open(room, identity: self.previewIdentity)
-                if !Task.isCancelled, !self.liveHandedOff, self.live.audioUnavailable { self.interrupt() }
+            guard !Task.isCancelled, let self, !self.suspended, !self.userPaused, !self.liveHandedOff else { return }
+            await self.live.open(room, identity: self.previewIdentity, refresh: refresh)
+            if !Task.isCancelled, !self.liveHandedOff, self.live.audioUnavailable { self.interrupt() }
+        }
+    }
+
+    public func retryLivePreview() {
+        guard !suspended, !userPaused, !liveHandedOff, let id = currentID,
+              let room = posts[id]?.live, failedLiveID == room.id else { return }
+        startPreview(room, refresh: true)
+    }
+
+    /// 状态查询与首帧并行。正常播放时降低查询频率，断流后尽快核实是否下播。
+    private func monitorPreview(_ room: LiveRoom) {
+        previewMonitor = Task { [weak self] in
+            var lastCheck: ContinuousClock.Instant?
+            var refreshed = false
+            var check: Task<Void, Never>?
+            defer { check?.cancel() }
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .seconds(1)) } catch { return }
+                guard let self, self.live.roomID == room.id else { return }
+                let waiting = self.live.isWaiting || self.live.error != nil
+                let interval: Duration = waiting ? .seconds(5) : .seconds(30)
+                if check == nil, lastCheck.map({ $0.duration(to: .now) >= interval }) ?? true {
+                    lastCheck = .now
+                    check = Task { [weak self] in
+                        defer { check = nil }
+                        guard await DYLiveStatus.hasEnded(room), !Task.isCancelled, let self,
+                              self.live.roomID == room.id, !self.liveHandedOff else { return }
+                        self.tuning?.cancel()
+                        self.live.markEnded(room.id)
+                    }
+                }
+                if self.live.error != nil, !refreshed {
+                    refreshed = true
+                    self.retryLivePreview()
+                }
             }
         }
     }
@@ -114,7 +169,9 @@ public final class PlayerPool {
     /// 预览尚未开播也要保留交接关系，避免返回动画中提前开流。
     public func handOffLivePreview(for room: LiveRoom) -> LivePlayer? {
         guard !liveHandedOff, !interrupted, !userPaused, let id = currentID, posts[id]?.live?.id == room.id else { return nil }
-        if !live.isActive(for: room.id, identity: previewIdentity) { tune(nil) }
+        // 预览线路可能还在解析中。保留这次连接，让直播间直接接着等它出首帧。
+        previewMonitor?.cancel()
+        previewMonitor = nil
         liveHandedOff = true
         return live
     }
@@ -122,7 +179,7 @@ public final class PlayerPool {
     public func finishLivePreviewHandoff() {
         liveHandedOff = false
         guard let id = currentID, let room = posts[id]?.live else { tune(nil); return }
-        liveSurface?.show(live: live.layer)
+        liveSurface?.show(live: live.layer, size: live.size)
         if !suspended { tune(room) }
         else if !live.isActive(for: room.id, identity: previewIdentity) { tune(nil) }
     }
@@ -192,6 +249,8 @@ public final class PlayerPool {
     }
 
     deinit {
+        tuning?.cancel()
+        previewMonitor?.cancel()
         recovery?.cancel()
         DYStreamStore.shared.setKept(nil, owner: ObjectIdentifier(self))
     }
@@ -230,6 +289,10 @@ public final class PlayerPool {
         DYStreamStore.shared.setNext(near.map(\.id))
         for s in slots where s.postID.map({ !ids.contains($0) }) ?? false { release(s) }
         near.forEach(load)
+        // 只预取相邻直播的游客线路，播放层和音频仍由当前页独占。
+        if !suspended, !listens {
+            AweClient.shared.prefetchLive(near.compactMap(\.live), identity: previewIdentity)
+        }
         posts = posts.filter { ids.contains($0.key) }
         tracks = tracks.filter { ids.contains($0.key) }
     }
@@ -250,7 +313,7 @@ public final class PlayerPool {
             guard id == currentID else { return }
             liveSurface = surface
             // 交互式返回可能取消。直播间归还之前，预览不能抢走主显示层。
-            if !liveHandedOff { surface.show(live: live.layer) }
+            if !liveHandedOff { surface.show(live: live.layer, size: live.size) }
             return
         }
         guard let s = slot(id) else { surface.show(nil); return }
@@ -455,7 +518,10 @@ public final class PlayerPool {
             slides.enter(post.images.count, on: gallery(post.id))
             if !suspended { slides.run(true) }
         }
-        if let room = post.live { if !suspended { tune(room) }; return }
+        if let room = post.live {
+            if !suspended { tune(room) }
+            return
+        }
         guard let s = slot(post.id) else { return }
         if !post.isGallery {
             DYStreamStore.shared.activate(post.id, at: clock.time)

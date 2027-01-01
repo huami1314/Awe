@@ -9,8 +9,8 @@ final class DYLiveFLV: NSObject, URLSessionDataDelegate, @unchecked Sendable {
 
     let layer = AVSampleBufferDisplayLayer()
     /// 都在主线程回调
-    var onState: (@MainActor (State) -> Void)?
-    var onSize: (@MainActor (CGSize) -> Void)?
+    var onState: (@MainActor (Int, State) -> Void)?
+    var onSize: (@MainActor (Int, CGSize) -> Void)?
 
     // 以下全部只在 queue 上碰
     private let queue = DispatchQueue(label: "awe.live", qos: .userInitiated)
@@ -19,7 +19,9 @@ final class DYLiveFLV: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     private let sync = AVSampleBufferRenderSynchronizer()
     private var session: URLSession?
     private var streams: [URL] = []
+    private var generation = 0
     private var attempt = 0
+    private var nextStream = 0
     private var buffer = Data()
     private var skippedHeader = false
     private var videoFormat: CMVideoFormatDescription?
@@ -51,34 +53,45 @@ final class DYLiveFLV: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     private var last = 0.0
     private var isPlaying = false
     private var timer: DispatchSourceTimer?
-    private var idleSince = Date.now
+    private var lastVideoPTS = -Double.infinity
+    private var lastVideoProgress = ContinuousClock.now
+    private var startedThisConnection = false
+    private var connectionStarted = ContinuousClock.now
+    private var lastClockTime = 0.0
+    private var lastClockProgress = ContinuousClock.now
     private var closed = false
     private var heldAt: Date?
-    /// 在播却没出画面的时长；跳过了几条没画面的线路
-    private var dark = 0.0, skipped = 0
+    private var dark = 0.0
     #if DEBUG
     private var beats = 0
     #endif
 
     /// 攒够这么多秒再开播 / 落后超过这么多就稍微加速追上
-    private static let startBuffer = 0.5, maxLag = 4.0
+    private static let startBuffer = 0.25, rebuffer = 0.5, maxLag = 4.0
+    /// 首条线路迟迟不给配置、视频包或画面时尽快换线，避免一直停在封面上等满 4 秒。
+    private static let startupConfigTimeout: Duration = .milliseconds(1500)
+    private static let startupVideoTimeout: Duration = .milliseconds(2500)
+    private static let startupPictureTimeout: Duration = .milliseconds(3000)
 
     override init() {
         video = layer.sampleBufferRenderer
         super.init()
         layer.videoGravity = .resizeAspectFill
+        // 直播自己控制首播和再缓冲水位，避免同步器再等一轮音视频数据。
+        sync.delaysRateChangeUntilHasSufficientMediaData = false
         sync.addRenderer(video)
         sync.addRenderer(audio)
         audio.audioTimePitchAlgorithm = .timeDomain
     }
 
-    func open(_ urls: [URL], suspended: Bool) {
+    func open(_ urls: [URL], suspended: Bool, generation: Int) {
         queue.async { [self] in
             // connect 会断开旧连接并重置音画时钟。
             timer?.cancel()
+            self.generation = generation
             streams = urls
             attempt = 0
-            skipped = 0
+            nextStream = 0
             closed = false
             heldAt = suspended ? .now : nil
             backgroundAudioOnly = false
@@ -147,7 +160,6 @@ final class DYLiveFLV: NSObject, URLSessionDataDelegate, @unchecked Sendable {
                 heldAt = nil
                 if since > 1.5 || audio.status == .failed {
                     attempt = 0
-                    skipped = 0
                     connect()
                     return
                 }
@@ -205,14 +217,21 @@ final class DYLiveFLV: NSObject, URLSessionDataDelegate, @unchecked Sendable {
 
     private func connect(clearPicture: Bool = false) {
         session?.invalidateAndCancel()
+        session = nil
         guard !closed else { return }
-        guard !streams.isEmpty, attempt < streams.count + 3 else { report(.failed); return }
-        let url = streams[(attempt + skipped) % streams.count]
+        guard !streams.isEmpty, attempt < max(3, streams.count) else {
+            timer?.cancel()
+            timer = nil
+            sync.rate = 0
+            report(.failed)
+            return
+        }
+        let url = streams[nextStream]
+        nextStream = (nextStream + 1) % streams.count
         dark = 0
         attempt += 1
         reset(clearPicture: clearPicture)
         report(.waiting)
-        idleSince = .now
         let q = OperationQueue()
         q.underlyingQueue = queue
         q.maxConcurrentOperationCount = 1
@@ -245,6 +264,12 @@ final class DYLiveFLV: NSObject, URLSessionDataDelegate, @unchecked Sendable {
         failedReplayTime = 0
         clearReplayCache()
         first = nil
+        lastVideoPTS = -.infinity
+        lastVideoProgress = .now
+        startedThisConnection = false
+        connectionStarted = .now
+        lastClockTime = 0
+        lastClockProgress = .now
         last = 0
         nextAudio = nil
         isPlaying = false
@@ -261,7 +286,6 @@ final class DYLiveFLV: NSObject, URLSessionDataDelegate, @unchecked Sendable {
 
     func urlSession(_ s: URLSession, dataTask: URLSessionDataTask, didReceive d: Data) {
         guard s === session else { return }
-        idleSince = .now
         buffer.append(d)
         parse()
     }
@@ -270,7 +294,11 @@ final class DYLiveFLV: NSObject, URLSessionDataDelegate, @unchecked Sendable {
         guard s === session, !closed else { return }
         DYLiveModel.log("DDLIVE end \(e?.localizedDescription ?? "eof")")
         // 断了：主播下播或线路抖动，换下一条再试
-        queue.asyncAfter(deadline: .now() + 0.6) { [weak self] in self?.connect() }
+        let delay = attempt < streams.count ? 0.15 : 0.6
+        queue.asyncAfter(deadline: .now() + delay) { [weak self, weak s] in
+            guard let self, let s, s === self.session else { return }
+            self.connect()
+        }
     }
 
     // MARK: 拆包
@@ -323,7 +351,7 @@ final class DYLiveFLV: NSObject, URLSessionDataDelegate, @unchecked Sendable {
             videoFormat = f
             let d = CMVideoFormatDescriptionGetPresentationDimensions(f, usePixelAspectRatio: true, useCleanAperture: true)
             DYLiveModel.log("DDLIVE video \(isHEVC ? "hevc" : "avc") \(Int(d.width))x\(Int(d.height))")
-            Task { @MainActor [weak self] in self?.onSize?(d) }
+            Task { @MainActor [weak self, generation] in self?.onSize?(generation, d) }
             return
         }
         guard type == 1, let format = videoFormat, !body.isEmpty else { return }
@@ -346,10 +374,14 @@ final class DYLiveFLV: NSObject, URLSessionDataDelegate, @unchecked Sendable {
             let d = unsafeBitCast(CFArrayGetValueAtIndex(a, 0), to: CFMutableDictionary.self)
             CFDictionarySetValue(d, Unmanaged.passUnretained(kCMSampleAttachmentKey_NotSync).toOpaque(), Unmanaged.passUnretained(kCFBooleanTrue).toOpaque())
         }
+        if timing.presentationTimeStamp.seconds > lastVideoPTS {
+            lastVideoPTS = timing.presentationTimeStamp.seconds
+            lastVideoProgress = .now
+        }
         rememberVideo(out, key: key)
         defer { arrived(Double(ms) / 1000) }
         guard !backgroundAudioOnly, !flushPending else { return }
-        if Date.now >= rendererGraceUntil, video.status == .failed || (video.requiresFlushToResumeDecoding && !layer.isReadyForDisplay) {
+        if Date.now >= rendererGraceUntil, video.status == .failed || video.requiresFlushToResumeDecoding {
             flushVideo()
             return
         }
@@ -510,34 +542,81 @@ final class DYLiveFLV: NSObject, URLSessionDataDelegate, @unchecked Sendable {
 
     private func arrived(_ t: Double) {
         if first == nil { first = t }
+        if backgroundAudioOnly, t > last { lastVideoProgress = .now }
         last = max(last, t)
         guard !isPlaying, heldAt == nil, let first, last - first >= Self.startBuffer else { return }
         let now = sync.currentTime().seconds
         // 第一次从最早的画面开始；中途卡住后从停住的地方接着放
         let from = now >= first && now < last ? now : first
-        guard last - from >= Self.startBuffer else { return }
+        let required = now > 0 ? Self.rebuffer : Self.startBuffer
+        guard last - from >= required else { return }
         sync.setRate(1, time: CMTime(seconds: from, preferredTimescale: 1000))
         isPlaying = true
-        attempt = 0
+        startedThisConnection = true
+        lastClockTime = from
+        lastClockProgress = .now
         report(.playing)
     }
 
     private func tick() {
-        guard !closed else { return }
+        guard !closed, session != nil else { return }
+        if heldAt != nil {
+            lastVideoProgress = .now
+            lastClockProgress = .now
+            connectionStarted = .now
+            return
+        }
+        if !startedThisConnection {
+            let waited = connectionStarted.duration(to: .now)
+            let limit: Duration
+            let stage: String
+            if lastVideoPTS.isInfinite {
+                if videoFormat == nil {
+                    limit = Self.startupConfigTimeout
+                    stage = "config"
+                } else {
+                    limit = Self.startupVideoTimeout
+                    stage = "video"
+                }
+            } else {
+                limit = Self.startupPictureTimeout
+                stage = "picture"
+            }
+            if waited >= limit {
+                DYLiveModel.log("DDLIVE startup timeout stage=\(stage)")
+                connect()
+                return
+            }
+        }
         if awaitingKeyframe {
             keyframeWait += 0.25
             if keyframeWait > 3 {
                 DYLiveModel.log("DDLIVE foreground no keyframe, reconnect")
                 awaitingKeyframe = false
                 keyframeWait = 0
-                attempt = 0
-                skipped = 0
                 connect()
                 return
             }
         }
-        if isPlaying, heldAt == nil {
-            let left = last - sync.currentTime().seconds
+        // 即使连接还在收数据，关键帧、视频时间戳或渲染时钟也可能一直停住。
+        if lastVideoProgress.duration(to: .now) >= .seconds(4) {
+            connect()
+            return
+        }
+        let needsRecovery = video.status == .failed || video.requiresFlushToResumeDecoding
+        if isPlaying {
+            let now = sync.currentTime().seconds
+            if now > lastClockTime {
+                lastClockTime = now
+                lastClockProgress = .now
+                if let first, now - first >= 1, backgroundAudioOnly || (layer.isReadyForDisplay && !needsRecovery) {
+                    attempt = 0
+                }
+            } else if lastClockProgress.duration(to: .now) >= .seconds(3) {
+                connect()
+                return
+            }
+            let left = last - now
             if left < 0.05 {
                 // 放空了，停住等数据
                 sync.rate = 0
@@ -546,24 +625,21 @@ final class DYLiveFLV: NSObject, URLSessionDataDelegate, @unchecked Sendable {
                 report(.waiting)
             } else if left > Self.maxLag, sync.rate == 1 { sync.rate = 1.1 } else if left < 1.5, sync.rate > 1 { sync.rate = 1 }
         }
-        if !backgroundAudioOnly, video.status == .failed, !flushPending, Date.now >= rendererGraceUntil {
+        if !backgroundAudioOnly, needsRecovery, !flushPending {
             failedReplayTime += 0.25
             if failedReplayTime > 1.5 {
                 DYLiveModel.log("DDLIVE video failed, reconnect")
                 failedReplayTime = 0
-                attempt = 0
-                skipped = 0
                 connect()
                 return
             }
-        } else if video.status != .failed {
+        } else if !needsRecovery {
             failedReplayTime = 0
         }
         // 声音在走、画面一直不出来：换一条线路
-        dark = isPlaying && heldAt == nil && !backgroundAudioOnly && videoFormat != nil && !layer.isReadyForDisplay ? dark + 0.25 : 0
-        if dark > 3, skipped < streams.count, !backgroundAudioOnly {
+        dark = isPlaying && !backgroundAudioOnly && videoFormat != nil && !layer.isReadyForDisplay ? dark + 0.25 : 0
+        if dark > 3 {
             DYLiveModel.log("DDLIVE no picture, next")
-            skipped += 1
             connect()
             return
         }
@@ -571,8 +647,9 @@ final class DYLiveFLV: NSObject, URLSessionDataDelegate, @unchecked Sendable {
         beats += 1
         if beats % 12 == 0 { DYLiveModel.log("DDLIVE state=\(video.status.rawValue) err=\(video.error?.localizedDescription ?? "-") flush=\(video.requiresFlushToResumeDecoding) ready=\(video.isReadyForMoreMediaData) t=\(sync.currentTime().seconds) last=\(last) rate=\(sync.rate) frame=\(layer.frame) up=\(layer.superlayer != nil) shown=\(layer.isReadyForDisplay)") }
         #endif
-        if Date.now.timeIntervalSince(idleSince) > 8 { DYLiveModel.log("DDLIVE stalled"); connect() }
     }
 
-    private func report(_ s: State) { Task { @MainActor [weak self] in self?.onState?(s) } }
+    private func report(_ s: State) {
+        Task { @MainActor [weak self, generation] in self?.onState?(generation, s) }
+    }
 }

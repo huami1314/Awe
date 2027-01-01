@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 import Foundation
 
-/// 用户主页的直播状态：走公开的直播网页接口，只读、不带账号 Cookie。
+/// 用户主页和信息流的直播状态：走公开的直播网页接口，只读、不带账号 Cookie。
 @MainActor
 enum DYLiveStatus {
     private static let session: URLSession = {
@@ -14,7 +14,7 @@ enum DYLiveStatus {
     }()
 
     static func room(sec: String) async -> DYLiveRoom? {
-        guard !sec.isEmpty, let body = await fetchRoom(sec: sec) else {
+        guard !sec.isEmpty, let body = await fetchRoom(sec: sec), intValue(body["status"]) == 2 else {
             DYLiveModel.log("DDLIVEPROFILE live=0")
             return nil
         }
@@ -56,7 +56,6 @@ enum DYLiveStatus {
         } else if let room = body["room"] as? [String: Any], body["status"] == nil {
             body = room
         }
-        guard intValue(body["status"]) == 2 else { return nil }
         return body
     }
 
@@ -106,8 +105,23 @@ enum DYLiveStatus {
         )
     }
 
-    /// 公开作品数据里只有内部房间号；再从分享页数据里取直播间号（web_rid）
-    private static func resolveWebRid(roomID: String, sec: String) async -> String? {
+    /// 预览没有聊天连接，按这一场的房间号查询。网络失败、缺少线路都不能视为关播。
+    static func hasEnded(_ room: LiveRoom) async -> Bool {
+        guard !room.id.isEmpty else { return false }
+        let sec = room.owner.secUid ?? ""
+        if let body = await reflowRoom(roomID: room.id, sec: sec), intValue(body["status"]) != nil {
+            return confirmsEnd(body, roomID: room.id)
+        }
+        guard !Task.isCancelled, !sec.isEmpty, let body = await fetchRoom(sec: sec) else { return false }
+        return confirmsEnd(body, roomID: room.id)
+    }
+
+    static func confirmsEnd(_ body: [String: Any], roomID: String) -> Bool {
+        let id = stringValue(body["id_str"]) ?? stringValue(body["id"]) ?? stringValue(body["room_id"])
+        return !roomID.isEmpty && id == roomID && intValue(body["status"]) == 4
+    }
+
+    private static func reflowRoom(roomID: String, sec: String) async -> [String: Any]? {
         var comps = URLComponents(string: "https://webcast.amemv.com/webcast/room/reflow/info/")
         comps?.queryItems = [
             URLQueryItem(name: "type_id", value: "0"),
@@ -119,9 +133,15 @@ enum DYLiveStatus {
             URLQueryItem(name: "aid", value: "6383"),
             URLQueryItem(name: "device_platform", value: "web"),
         ]
-        if let url = comps?.url, let json = await fetchJSON(url),
-           let data = json["data"] as? [String: Any],
-           let room = data["room"] as? [String: Any] {
+        guard let url = comps?.url, let json = await fetchJSON(url),
+              intValue(json["status_code"]) ?? 0 == 0,
+              let data = json["data"] as? [String: Any] else { return nil }
+        return data["room"] as? [String: Any]
+    }
+
+    /// 公开作品数据里只有内部房间号；再从分享页数据里取直播间号（web_rid）
+    static func resolveWebRid(roomID: String, sec: String) async -> String? {
+        if let room = await reflowRoom(roomID: roomID, sec: sec) {
             if let rid = stringValue(room["web_rid"]), isWebRid(rid) { return rid }
             if let owner = room["owner"] as? [String: Any],
                let rid = stringValue(owner["web_rid"]), isWebRid(rid) { return rid }
