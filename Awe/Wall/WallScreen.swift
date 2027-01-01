@@ -67,7 +67,7 @@ struct WallScreen: View {
             Group { if Locator.shared.city == nil { CityMissing().frame(maxHeight: .infinity) } else { Wall(model: router.nearby, zoom: zoom) } }
                 // 划到这里才问位置
                 .task(id: router.stream) { if router.stream == .nearby { await Locator.shared.locateIfNeeded() } }
-        case .live: LiveGrid(isFront: router.stream == .live && router.path.isEmpty)
+        case .live: LiveGrid(isFront: router.stream == .live && router.path.isEmpty).id(client.generation)
         }
     }
 }

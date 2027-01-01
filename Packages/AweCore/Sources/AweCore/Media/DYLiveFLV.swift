@@ -30,6 +30,23 @@ final class DYLiveFLV: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     /// 下一包声音该接在哪
     private var nextAudio: CMTime?
     private var hasKeyframe = false
+    /// 后台只播放音频，视频压缩帧留给前台恢复。
+    private var backgroundAudioOnly = false
+    /// 回前台恢复正常画面时，等下一个关键帧接上
+    private var awaitingKeyframe = false
+    private var keyframeWait = 0.0
+    /// 回前台清空画面缓冲期间先不往渲染器塞帧，等 flush 完成后整体补进 GOP
+    private var flushPending = false
+    private var flushToken = 0
+    /// 保留覆盖播放时钟的关键帧及后续压缩帧。网络可能领先播放数个 GOP。
+    private var cachedGOP: [CMSampleBuffer] = []
+    private var keyframes: [Int] = []
+    private var cachedBytes = 0
+    private let gopLimit = 600
+    private let cacheByteLimit = 24 * 1024 * 1024
+    /// 刚重建画面后给解码器一点恢复时间，期间不因为残留的 failed/flush 状态再次清帧
+    private var rendererGraceUntil = Date.distantPast
+    private var failedReplayTime = 0.0
     private var first: Double?
     private var last = 0.0
     private var isPlaying = false
@@ -44,7 +61,7 @@ final class DYLiveFLV: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     #endif
 
     /// 攒够这么多秒再开播 / 落后超过这么多就稍微加速追上
-    private static let startBuffer = 0.8, maxLag = 4.0
+    private static let startBuffer = 0.5, maxLag = 4.0
 
     override init() {
         video = layer.sampleBufferRenderer
@@ -55,14 +72,17 @@ final class DYLiveFLV: NSObject, URLSessionDataDelegate, @unchecked Sendable {
         audio.audioTimePitchAlgorithm = .timeDomain
     }
 
-    func open(_ urls: [URL]) {
+    func open(_ urls: [URL], suspended: Bool) {
         queue.async { [self] in
+            // connect 会断开旧连接并重置音画时钟。
+            timer?.cancel()
             streams = urls
             attempt = 0
             skipped = 0
             closed = false
-            heldAt = nil
-            connect()
+            heldAt = suspended ? .now : nil
+            backgroundAudioOnly = false
+            connect(clearPicture: true)
             let t = DispatchSource.makeTimerSource(queue: queue)
             t.schedule(deadline: .now() + 0.25, repeating: 0.25)
             t.setEventHandler { [weak self] in self?.tick() }
@@ -78,10 +98,14 @@ final class DYLiveFLV: NSObject, URLSessionDataDelegate, @unchecked Sendable {
             timer = nil
             session?.invalidateAndCancel()
             session = nil
-            sync.setRate(0, time: .zero)
-            video.flush(removingDisplayedImage: true) {}
-            audio.flush()
+            heldAt = nil
+            backgroundAudioOnly = false
+            reset(clearPicture: true)
         }
+    }
+
+    func setMuted(_ muted: Bool) {
+        queue.async { [self] in audio.isMuted = muted }
     }
 
     /// 停住时画面留在最后一帧，数据照收；停得久了就重新连
@@ -95,22 +119,98 @@ final class DYLiveFLV: NSObject, URLSessionDataDelegate, @unchecked Sendable {
             }
             let since = heldAt.map { Date.now.timeIntervalSince($0) } ?? 0
             heldAt = nil
+            if audio.status == .failed { connect(); return }
             guard isPlaying else { return }
-            if since > 15 { connect(); return }
-            sync.setRate(1, time: CMTime(seconds: max(sync.currentTime().seconds, last - 1.2), preferredTimescale: 1000))
+            // 短时间暂停直接从原时钟接着放；停得久了重新连，避免跳时间时视频等关键帧而声音先走造成不同步
+            if since > 1.5 { connect(); return }
+            sync.rate = 1
+        }
+    }
+
+    /// 退到后台期间只保留音频，减少画面渲染器堆积
+    func enterBackgroundAudio() {
+        queue.async { [self] in
+            guard !closed, !backgroundAudioOnly else { return }
+            backgroundAudioOnly = true
+            flushVideo()
+        }
+    }
+
+    /// 快速切回时复用正在进行的 flush，完成回调负责补帧。
+    func resumeForeground() {
+        queue.async { [self] in
+            guard !closed, !streams.isEmpty else { return }
+            let wasBackground = backgroundAudioOnly
+            backgroundAudioOnly = false
+            if let held = heldAt {
+                let since = Date.now.timeIntervalSince(held)
+                heldAt = nil
+                if since > 1.5 || audio.status == .failed {
+                    attempt = 0
+                    skipped = 0
+                    connect()
+                    return
+                }
+                sync.rate = 1
+            }
+            if wasBackground, !flushPending {
+                if video.status == .failed || video.requiresFlushToResumeDecoding {
+                    flushVideo()
+                } else {
+                    enqueueReplayGOP()
+                }
+            }
+        }
+    }
+
+    private func flushVideo() {
+        guard !flushPending else { return }
+        flushPending = true
+        awaitingKeyframe = false
+        keyframeWait = 0
+        flushToken += 1
+        let token = flushToken
+        // 保留当前定格画面，只清掉排队里的旧帧
+        video.flush(removingDisplayedImage: false) { [weak self] in
+            guard let self else { return }
+            self.queue.async { [weak self] in
+                guard let self, !self.closed, token == self.flushToken else { return }
+                self.flushPending = false
+                if !self.backgroundAudioOnly { self.enqueueReplayGOP() }
+            }
+        }
+    }
+
+    /// 用时钟之前的帧重建解码器，只显示赶得上当前音频的画面。
+    private func enqueueReplayGOP() {
+        rendererGraceUntil = Date.now.addingTimeInterval(1)
+        guard !cachedGOP.isEmpty else {
+            awaitingKeyframe = true
+            keyframeWait = 0
+            return
+        }
+        awaitingKeyframe = false
+        keyframeWait = 0
+        let now = sync.currentTime().seconds
+        let start = keyframes.last { cachedGOP[$0].presentationTimeStamp.seconds <= now } ?? 0
+        // 按解码顺序重建参考帧，第一帧未过期的画面就交给同步时钟显示。
+        for sample in cachedGOP[start...] {
+            let pts = CMSampleBufferGetPresentationTimeStamp(sample).seconds
+            let onTime = pts.isFinite && pts >= now
+            if let copy = Self.replaySample(sample, display: onTime) { video.enqueue(copy) }
         }
     }
 
     // MARK: 连接
 
-    private func connect() {
+    private func connect(clearPicture: Bool = false) {
         session?.invalidateAndCancel()
         guard !closed else { return }
         guard !streams.isEmpty, attempt < streams.count + 3 else { report(.failed); return }
         let url = streams[(attempt + skipped) % streams.count]
         dark = 0
         attempt += 1
-        reset()
+        reset(clearPicture: clearPicture)
         report(.waiting)
         idleSince = .now
         let q = OperationQueue()
@@ -126,23 +226,30 @@ final class DYLiveFLV: NSObject, URLSessionDataDelegate, @unchecked Sendable {
         DYLiveModel.log("DDLIVE open \(url.lastPathComponent)")
     }
 
-    private func reset() {
+    private func reset(clearPicture: Bool) {
         buffer.removeAll(keepingCapacity: true)
         skippedHeader = false
         videoFormat = nil
         audioFormat = nil
         audioConfig = Data()
-        restartClock()
+        restartClock(clearPicture: clearPicture)
     }
 
-    private func restartClock() {
+    private func restartClock(clearPicture: Bool = false) {
         hasKeyframe = false
+        awaitingKeyframe = false
+        keyframeWait = 0
+        flushPending = false
+        flushToken += 1
+        rendererGraceUntil = .distantPast
+        failedReplayTime = 0
+        clearReplayCache()
         first = nil
         last = 0
         nextAudio = nil
         isPlaying = false
         sync.setRate(0, time: .zero)
-        video.flush()
+        if clearPicture { video.flush(removingDisplayedImage: true) {} } else { video.flush() }
         audio.flush()
     }
 
@@ -221,6 +328,11 @@ final class DYLiveFLV: NSObject, URLSessionDataDelegate, @unchecked Sendable {
         }
         guard type == 1, let format = videoFormat, !body.isEmpty else { return }
         checkJump(ms)
+        if awaitingKeyframe {
+            guard key else { return }
+            awaitingKeyframe = false
+            keyframeWait = 0
+        }
         guard hasKeyframe || key else { return }
         hasKeyframe = true
         guard let block = Self.block(body) else { return }
@@ -234,9 +346,49 @@ final class DYLiveFLV: NSObject, URLSessionDataDelegate, @unchecked Sendable {
             let d = unsafeBitCast(CFArrayGetValueAtIndex(a, 0), to: CFMutableDictionary.self)
             CFDictionarySetValue(d, Unmanaged.passUnretained(kCMSampleAttachmentKey_NotSync).toOpaque(), Unmanaged.passUnretained(kCFBooleanTrue).toOpaque())
         }
-        if video.status == .failed || video.requiresFlushToResumeDecoding { video.flush(); hasKeyframe = key; if !key { return } }
+        rememberVideo(out, key: key)
+        defer { arrived(Double(ms) / 1000) }
+        guard !backgroundAudioOnly, !flushPending else { return }
+        if Date.now >= rendererGraceUntil, video.status == .failed || (video.requiresFlushToResumeDecoding && !layer.isReadyForDisplay) {
+            flushVideo()
+            return
+        }
         video.enqueue(out)
-        arrived(Double(ms) / 1000)
+    }
+
+    private func clearReplayCache() {
+        cachedGOP.removeAll(keepingCapacity: true)
+        keyframes.removeAll(keepingCapacity: true)
+        cachedBytes = 0
+    }
+
+    private func rememberVideo(_ sample: CMSampleBuffer, key: Bool) {
+        guard key || !cachedGOP.isEmpty else { return }
+        if key { keyframes.append(cachedGOP.count) }
+        cachedGOP.append(sample)
+        cachedBytes += sample.totalSampleSize
+        let now = key ? sync.currentTime().seconds : nil
+        // 只按整组淘汰，避免缓存从无法解码的差分帧开始。
+        while keyframes.count > 1 {
+            let next = keyframes[1]
+            let expired = now.map { cachedGOP[next].presentationTimeStamp.seconds <= $0 } ?? false
+            guard expired || cachedGOP.count > gopLimit || cachedBytes > cacheByteLimit else { break }
+            for frame in cachedGOP.prefix(next) { cachedBytes -= frame.totalSampleSize }
+            cachedGOP.removeFirst(next)
+            keyframes = keyframes.dropFirst().map { $0 - next }
+        }
+        if cachedGOP.count > gopLimit || cachedBytes > cacheByteLimit { clearReplayCache() }
+    }
+
+    /// 复制帧并按需标记只解码不显示，用来重建参考帧
+    private static func replaySample(_ sample: CMSampleBuffer, display: Bool) -> CMSampleBuffer? {
+        var copy: CMSampleBuffer?
+        guard CMSampleBufferCreateCopy(allocator: nil, sampleBuffer: sample, sampleBufferOut: &copy) == noErr, let copy else { return nil }
+        guard !display else { return copy }
+        guard let a = CMSampleBufferGetSampleAttachmentsArray(copy, createIfNecessary: true), CFArrayGetCount(a) > 0 else { return copy }
+        let d = unsafeBitCast(CFArrayGetValueAtIndex(a, 0), to: CFMutableDictionary.self)
+        CFDictionarySetValue(d, Unmanaged.passUnretained(kCMSampleAttachmentKey_DoNotDisplay).toOpaque(), Unmanaged.passUnretained(kCFBooleanTrue).toOpaque())
+        return copy
     }
 
     private func readAudio(_ b: UnsafeRawBufferPointer, _ ms: Int) {
@@ -372,6 +524,18 @@ final class DYLiveFLV: NSObject, URLSessionDataDelegate, @unchecked Sendable {
 
     private func tick() {
         guard !closed else { return }
+        if awaitingKeyframe {
+            keyframeWait += 0.25
+            if keyframeWait > 3 {
+                DYLiveModel.log("DDLIVE foreground no keyframe, reconnect")
+                awaitingKeyframe = false
+                keyframeWait = 0
+                attempt = 0
+                skipped = 0
+                connect()
+                return
+            }
+        }
         if isPlaying, heldAt == nil {
             let left = last - sync.currentTime().seconds
             if left < 0.05 {
@@ -382,9 +546,22 @@ final class DYLiveFLV: NSObject, URLSessionDataDelegate, @unchecked Sendable {
                 report(.waiting)
             } else if left > Self.maxLag, sync.rate == 1 { sync.rate = 1.1 } else if left < 1.5, sync.rate > 1 { sync.rate = 1 }
         }
+        if !backgroundAudioOnly, video.status == .failed, !flushPending, Date.now >= rendererGraceUntil {
+            failedReplayTime += 0.25
+            if failedReplayTime > 1.5 {
+                DYLiveModel.log("DDLIVE video failed, reconnect")
+                failedReplayTime = 0
+                attempt = 0
+                skipped = 0
+                connect()
+                return
+            }
+        } else if video.status != .failed {
+            failedReplayTime = 0
+        }
         // 声音在走、画面一直不出来：换一条线路
-        dark = isPlaying && heldAt == nil && videoFormat != nil && !layer.isReadyForDisplay ? dark + 0.25 : 0
-        if dark > 3, skipped < streams.count {
+        dark = isPlaying && heldAt == nil && !backgroundAudioOnly && videoFormat != nil && !layer.isReadyForDisplay ? dark + 0.25 : 0
+        if dark > 3, skipped < streams.count, !backgroundAudioOnly {
             DYLiveModel.log("DDLIVE no picture, next")
             skipped += 1
             connect()

@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: GPL-3.0-only
-import AVFoundation
 import AweCore
 import SwiftUI
 
@@ -32,9 +31,6 @@ final class Listener: Hashable {
     @ObservationIgnored private let router: Router
     @ObservationIgnored private let center = NowPlaying()
     @ObservationIgnored private var watch: Task<Void, Never>?
-    @ObservationIgnored private var events: [NSObjectProtocol] = []
-    /// 被电话打断前正放着
-    @ObservationIgnored private var wasPlaying = false
 
     var model: FeedModel { switch source { case .stream(let s): router.model(s); case .list(let m, _): m } }
     var pool: PlayerPool { model.pool }
@@ -94,25 +90,10 @@ final class Listener: Hashable {
                 self?.check()
             }
         }
-        let bell = NotificationCenter.default
-        events = [
-            bell.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: .main) { [weak self] n in
-                let info = n.userInfo, began = info?[AVAudioSessionInterruptionTypeKey] as? UInt == AVAudioSession.InterruptionType.began.rawValue
-                let resumes = AVAudioSession.InterruptionOptions(rawValue: info?[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0).contains(.shouldResume)
-                MainActor.assumeIsolated { self?.interrupted(began, resumes: resumes) }
-            },
-            // 拔了耳机就停，不能突然外放
-            bell.addObserver(forName: AVAudioSession.routeChangeNotification, object: nil, queue: .main) { [weak self] n in
-                guard n.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt == AVAudioSession.RouteChangeReason.oldDeviceUnavailable.rawValue else { return }
-                MainActor.assumeIsolated { self?.setPlaying(false) }
-            },
-        ]
     }
 
     private func end() {
         watch?.cancel()
-        events.forEach(NotificationCenter.default.removeObserver)
-        events = []
         center.unbind()
         pool.onFinish = nil
         // 盖着它的视频页自己会接着管；没有的话就停
@@ -165,7 +146,7 @@ final class Listener: Hashable {
     // MARK: 播放
 
     func setPlaying(_ on: Bool) {
-        guard pool.clock.isPaused == on else { return }
+        if on, !pool.clock.isPaused { return }
         on ? pool.resume() : pool.pause()
         center.update(self)
     }
@@ -179,10 +160,6 @@ final class Listener: Hashable {
     }
 
     func skip(_ by: Double) { seek(pool.clock.time + by) }
-
-    private func interrupted(_ began: Bool, resumes: Bool) {
-        if began { wasPlaying = !pool.clock.isPaused; setPlaying(false) } else if resumes, wasPlaying { setPlaying(true) }
-    }
 
     /// 半秒看一次：到点了没有，锁屏上的字要不要换。回了桌面界面不刷新，所以不靠界面来触发
     private func check() {

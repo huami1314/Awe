@@ -41,7 +41,7 @@ struct GlassBar: View {
     var body: some View {
         let r = Reactions.of(post)
         ZStack {
-            if let boost = model.pool.boost {
+            if let boost = model.pool.boost, post.live == nil {
                 SpeedLabel(speed: boost, locks: locksSpeed).frame(maxWidth: .infinity).transition(.scale(scale: 0.5).combined(with: .opacity))
             } else if let scrub {
                 ScrubTime(clock: model.pool.clock, time: scrub).transition(.blurReplace)
@@ -58,7 +58,11 @@ struct GlassBar: View {
                         .buttonStyle(.plain)
                         .accessibilityLabel("\(post.author.name)的主页")
                     VStack(alignment: .leading, spacing: 1) {
-                        Text(post.author.name).font(.callout.weight(.semibold))
+                        HStack(spacing: 5) {
+                            Text(post.author.name).font(.callout.weight(.semibold))
+                            if post.live != nil, model === router.live, post.sessionGeneration == client.generation,
+                               client.showsLiveFollow(for: post.author) { CardBadge.followed }
+                        }
                         PostMeta(post: post).font(.caption).foregroundStyle(.white.opacity(0.65))
                     }
                     .lineLimit(1)
@@ -66,7 +70,7 @@ struct GlassBar: View {
                     if canScrub { PlayedTime(clock: model.pool.clock).padding(.trailing, -6) }
                     if canFlip { PageCount(clock: model.pool.clock).padding(.trailing, -6) }
                     // 锁定的倍速要能点回正常，和能不能拖进度无关（短视频 canScrub=false 时也得有，否则锁了就回不去）
-                    if model.pool.rate != 1 {
+                    if model.pool.rate != 1, post.live == nil {
                         Button { model.pool.rate = 1 } label: {
                             Text(model.pool.rate.speed).font(.footnote.weight(.semibold)).monospacedDigit()
                                 .padding(.horizontal, 9).frame(height: 26).background(.white.opacity(0.18), in: .capsule)

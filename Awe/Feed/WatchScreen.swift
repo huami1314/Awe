@@ -64,7 +64,6 @@ struct WatchScreen: View {
     private var isWideVideo: Bool { model.current.map { $0.live == nil && !$0.isGallery && $0.aspect > 1.05 } == true }
 
     private static let sideWidth: CGFloat = 372
-    private static let panelFraction: CGFloat = 0.62
     /// 底下那一条离屏幕底边多远，让开系统的横杠。键盘出来时跟着上去
     private static func barBottom(_ safe: EdgeInsets) -> CGFloat { safe.bottom > 60 ? safe.bottom + 8 : max(safe.bottom - 12, 12) }
 
@@ -142,7 +141,7 @@ struct WatchScreen: View {
                                 guard !theater || isLive else { return }
                                 opened(post)
                                 // 面板还没长出来，玻璃条就先淡掉
-                                if post.live == nil { sheetHeight = full * Self.panelFraction }
+                                if post.live == nil { sheetHeight = full * mediaPanelFraction }
                             }
                             .frame(width: clean?.width(post)).frame(maxWidth: .infinity)
                             .matchedTransitionSource(id: "panel", in: glass)
@@ -178,7 +177,7 @@ struct WatchScreen: View {
                         .transition(.opacity)
                 }
                 // 玻璃条被面板盖住的时候，倍速提示浮在画面上
-                if !immersiveOn, let b = model.pool.boost, below > 40 || docks {
+                if let b = model.pool.boost, model.current?.live == nil, below > 40 || docks {
                     SpeedLabel(speed: b, locks: locksSpeed).padding(.horizontal, 18).frame(height: 44).glassEffect(.regular, in: .capsule)
                         .padding(.top, safe.top + 12).padding(.trailing, safe.trailing)
                         .frame(maxHeight: .infinity, alignment: .top)
@@ -301,15 +300,7 @@ struct WatchScreen: View {
                         .onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).minY - $0.safeAreaInsets.top } action: { top in
                             if showsPanel, !isClosing { sheetHeight = max(full - top, 0) }
                         }
-                        // 不用 .large：到了那一档系统会在底下垫实色，就不透了
-                        .presentationDetents([.fraction(Self.panelFraction), .fraction(0.98)])
-                        .presentationDragIndicator(.visible)
-                        .preferredColorScheme(.dark)
-                        .quietSheet(dim: 0.28)
-                        // 拉到全屏也不让系统在后面加黑，和半屏时一样透
-                        .presentationBackgroundInteraction(.enabled)
-                        .presentationContentInteraction(.scrolls)
-                        .navigationTransition(.zoom(sourceID: "panel", in: glass))
+                        .mediaPanel(source: "panel", in: glass)
                         .background { SheetClosing { closePanel() } }
                 }
             }
@@ -562,7 +553,13 @@ struct WatchScreen: View {
 
     private func opened(_ post: Post) {
         isClosing = false
-        if let room = post.live { router.open(.live(room, "panel", glass)) } else { withAnimation(.smooth(duration: 0.4)) { showsPanel = true } }
+        if let room = post.live { openLive(room) } else { withAnimation(.smooth(duration: 0.4)) { showsPanel = true } }
+    }
+
+    /// 从视频流里的直播卡片进直播间：预览流直接交接过去，画面不重拉
+    private func openLive(_ room: LiveRoom) {
+        let preview = LivePreviewHandoff(room: room, pool: model.pool)
+        router.open(.live(room, preview: preview))
     }
 
     /// 面板收起来，玻璃条变成输入框
@@ -579,7 +576,7 @@ struct WatchScreen: View {
         if isClean { return false }
         if writes { withAnimation(.smooth(duration: 0.3)) { writes = false }; return true }
         if showsPanel { withAnimation(.smooth(duration: 0.4)) { showsPanel = false }; return true }
-        if let room = post.live { router.open(.live(room, "panel", glass)); return true }
+        if let room = post.live { openLive(room); return true }
         if captionHit.contains(point) { withAnimation(.smooth(duration: 0.3)) { readsAll.toggle() }; return true }
         return false
     }

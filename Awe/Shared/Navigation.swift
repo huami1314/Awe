@@ -167,15 +167,7 @@ struct PostGrid: View {
                 }
                 .overlay(alignment: .topLeading) {
                     if post.isPinned {
-                        Text("置顶")
-                            .font(.system(size: 10, weight: .semibold))
-                            .tracking(0.4)
-                            .foregroundStyle(.black)
-                            .padding(.horizontal, 8)
-                            .frame(height: 18)
-                            .background(.white, in: .capsule)
-                            .padding(6)
-                            .accessibilityLabel("置顶")
+                        CardBadge(text: "置顶").padding(6)
                     }
                 }
                 .overlay { if watched { WatchedMark() } }

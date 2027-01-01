@@ -7,6 +7,13 @@ import WebKit
 @MainActor
 enum DYGuest {
     private static var task: Task<Void, Never>?
+    private static let session: URLSession = {
+        let c = URLSessionConfiguration.ephemeral
+        c.httpCookieStorage = nil
+        c.httpShouldSetCookies = false
+        c.timeoutIntervalForRequest = 8
+        return URLSession(configuration: c)
+    }()
 
     static func reset() { task = nil }
 
@@ -21,21 +28,34 @@ enum DYGuest {
 
     private static func register() async {
         guard (await DYNativeCookies.load().map["ttwid"] ?? "").isEmpty else { return }
+        let (tt, web) = await fetchCredentials()
+        let store = WKWebsiteDataStore.default()
+        await writeGuestCookies(ttwid: tt, webid: web, into: store)
+        DYNativeCookies.invalidate()
+        DYLiveModel.log("DDGUEST ttwid=\(tt != nil) webid=\(web != nil)")
+    }
+
+    /// 向抖音登记一次游客身份并取回 ttwid / webid（不读写任何 Cookie 仓）
+    static func fetchCredentials() async -> (ttwid: String?, webid: String?) {
         async let ttwid = fetchTTWID()
         async let webid = fetchWebID()
-        let (tt, web) = await (ttwid, webid)
-        let store = WKWebsiteDataStore.default().httpCookieStore
+        let tt = await ttwid
+        let web = await webid
+        return (tt, web)
+    }
+
+    /// 把游客 Cookie 写进指定数据仓
+    static func writeGuestCookies(ttwid tt: String?, webid web: String?, into store: WKWebsiteDataStore) async {
+        let cookies = store.httpCookieStore
         func put(_ name: String, _ value: String?) async {
             guard let value, !value.isEmpty, let c = HTTPCookie(properties: [
                 .name: name, .value: value, .domain: ".douyin.com", .path: "/", .secure: "TRUE",
                 .expires: Date(timeIntervalSinceNow: 86400 * 300)]) else { return }
-            await store.setCookie(c)
+            await cookies.setCookie(c)
         }
         await put("ttwid", tt)
         await put("webid", web)
         await put("s_v_web_id", DYNativeLogin.verifyFp())
-        DYNativeCookies.invalidate()
-        DYLiveModel.log("DDGUEST ttwid=\(tt != nil) webid=\(web != nil)")
     }
 
     private static func post(_ url: String, _ body: String) async -> (Data, HTTPURLResponse)? {
@@ -45,7 +65,7 @@ enum DYGuest {
         r.httpShouldHandleCookies = false
         r.setValue("application/json", forHTTPHeaderField: "Content-Type")
         r.setValue(DouyinWeb.userAgent, forHTTPHeaderField: "User-Agent")
-        guard let (d, resp) = try? await URLSession.shared.data(for: r), let h = resp as? HTTPURLResponse else { return nil }
+        guard let (d, resp) = try? await session.data(for: r), let h = resp as? HTTPURLResponse else { return nil }
         return (d, h)
     }
 

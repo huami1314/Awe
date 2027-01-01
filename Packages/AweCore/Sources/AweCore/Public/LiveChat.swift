@@ -47,11 +47,16 @@ public final class LiveChat {
     public private(set) var likes: Int?
     /// 排在最前面的三位观众的头像
     public private(set) var viewers: [URL] = []
+    public enum AudiencePrivacy: Sendable { case host, masked }
+    public private(set) var audiencePrivacy: AudiencePrivacy?
     public private(set) var speaking: Speaking = .loading
     public private(set) var hasEnded = false
+    /// 当前房间使用的入房身份
+    public private(set) var identity: LiveIdentity = .account
     private(set) var track: DanmakuTrack?
 
-    @ObservationIgnored private let page: DYHiddenPage
+    @ObservationIgnored private var page: DYHiddenPage?
+    @ObservationIgnored private var pageIdentity: LiveIdentity?
     @ObservationIgnored private let tap = Tap()
     @ObservationIgnored private var room: LiveRoom?
     @ObservationIgnored private var visit = UUID()
@@ -67,29 +72,43 @@ public final class LiveChat {
     @ObservationIgnored private var liking: Task<Void, Never>?
 
     public init() {
-        page = DYHiddenPage(tag: "live", idleSeconds: 2)
-        page.configure = { [tap] cfg in
-            cfg.userContentController.addUserScript(WKUserScript(source: DYLiveScripts.hook, injectionTime: .atDocumentStart, forMainFrameOnly: true))
-            cfg.userContentController.add(tap, name: "ddLiveIM")
-            Self.lean?.apply(cfg.userContentController)
-        }
         tap.receive = { [weak self] kind, data in self?.receive(kind, data) }
         Lean.compile { Self.lean = $0 }
     }
 
     // MARK: 进出
 
-    public func open(_ room: LiveRoom) {
+    public func open(_ room: LiveRoom, identity: LiveIdentity = .account) async {
         guard self.room?.id != room.id, !room.webRid.isEmpty, let url = URL(string: "https://live.douyin.com/\(room.webRid)") else { return }
         self.room = room
+        self.identity = identity
         visit = UUID()
+        let visit = self.visit
         track = DanmakuTrack(live: room)
         messages = []; list = []; pending = []; stats = .init()
-        passing = nil; online = nil; likes = nil; viewers = []
+        passing = nil; online = nil; likes = nil; viewers = []; audiencePrivacy = nil
         speaking = .loading
         hasEnded = false
         hasRaw = false
-        _ = page.open(url)
+
+        let store: WKWebsiteDataStore
+        let helpers: Bool
+        if identity == .guest {
+            await DYLiveGuestRuntime.shared.prepare()
+            store = DYLiveGuestRuntime.shared.store
+            helpers = false
+        } else {
+            store = .default()
+            helpers = true
+        }
+        guard visit == self.visit, self.room?.id == room.id, !Task.isCancelled else { return }
+        if page == nil || pageIdentity != identity {
+            page?.close()
+            page = makePage(store: store, loginHelpers: helpers)
+            pageIdentity = identity
+        }
+        _ = page?.open(url)
+        DYLiveModel.log("DDLIVECHAT open identity=\(identity.rawValue)")
         polling?.cancel()
         polling = Task { [weak self] in
             var beats = 0
@@ -111,13 +130,23 @@ public final class LiveChat {
         liking?.cancel(); liking = nil
         taps = 0
         track = nil
-        page.close()
+        page?.close()
     }
 
     /// 刚登录完，让网页也换成登录后的样子
     public func reload() {
         speaking = .loading
-        page.web?.reload()
+        page?.web?.reload()
+    }
+
+    private func makePage(store: WKWebsiteDataStore, loginHelpers: Bool) -> DYHiddenPage {
+        let page = DYHiddenPage(tag: "live", idleSeconds: 2, dataStore: store, loginHelpers: loginHelpers)
+        page.configure = { [tap = self.tap] cfg in
+            cfg.userContentController.addUserScript(WKUserScript(source: DYLiveScripts.hook, injectionTime: .atDocumentStart, forMainFrameOnly: true))
+            cfg.userContentController.add(tap, name: "ddLiveIM")
+            Self.lean?.apply(cfg.userContentController)
+        }
+        return page
     }
 
     // MARK: 收
@@ -164,7 +193,7 @@ public final class LiveChat {
     }
 
     private func poll(_ beat: Int) async {
-        guard let web = page.web else { return }
+        guard let web = page?.web else { return }
         let visit = visit
         guard let r = try? await web.evaluateJavaScript("({items: \(DYLiveScripts.lines), state: \(DYLiveScripts.composer)})") as? [String: Any],
               visit == self.visit else { return }
@@ -190,10 +219,39 @@ public final class LiveChat {
         deliver()
     }
 
+    public func audience() async throws -> [Author] {
+        guard let room, let web = page?.web else { throw AweError.failed("正在连接直播间，请稍后重试") }
+        let visit = visit
+        // 刚进房就点开观众列表时，等主文档就绪再发起请求。
+        for _ in 0..<40 {
+            if web.url?.lastPathComponent == room.webRid, web.estimatedProgress >= 0.5 { break }
+            try await Task.sleep(for: .milliseconds(125))
+            guard visit == self.visit else { throw CancellationError() }
+        }
+        let arguments = ["roomID": room.id, "webRid": room.webRid, "anchorID": room.owner.uid ?? "", "anchorSec": room.owner.secUid ?? ""]
+        let raw = try await web.callAsyncJavaScript(DYLiveAudience.request, arguments: arguments, contentWorld: .page)
+        try Task.checkCancellation()
+        guard visit == self.visit else { throw CancellationError() }
+        guard let json = raw as? String else { throw AweError.failed("正在连接直播间，请稍后重试") }
+        switch try DYLiveAudience.parse(json) {
+        case .restricted(let reason):
+            audiencePrivacy = reason
+            return []
+        case .visible(let people):
+            audiencePrivacy = nil
+            if viewers.isEmpty { viewers = Array(people.compactMap(\.avatar).prefix(3)) }
+            return people
+        }
+    }
+
     // MARK: 发
 
     /// 只有平台明确收下才算成功；没等到确认时如实说，不自动重发
     public func send(_ text: String) async throws {
+        if identity == .guest {
+            guard AweClient.shared.session == .signedIn else { throw AweError.needsLogin }
+            throw AweError.failed("游客身份不可发言")
+        }
         guard AweClient.shared.session == .signedIn else { throw AweError.needsLogin }
         switch speaking {
         case .needsLogin: throw AweError.needsLogin
@@ -201,7 +259,7 @@ public final class LiveChat {
         case .loading: throw AweError.failed("正在连接，请稍后再发")
         case .ready: break
         }
-        guard let web = page.web else { throw AweError.failed("正在连接，请稍后再发") }
+        guard let web = page?.web else { throw AweError.failed("正在连接，请稍后再发") }
         let visit = visit
         let raw = try? await web.callAsyncJavaScript(DYLiveScripts.send, arguments: ["text": text], contentWorld: .page) as? String
         guard visit == self.visit else { return }
@@ -214,6 +272,10 @@ public final class LiveChat {
 
     /// 双击点赞。连点攒在一起发，失败不提示也不重发
     public func like() throws {
+        if identity == .guest {
+            guard AweClient.shared.session == .signedIn else { throw AweError.needsLogin }
+            throw AweError.failed("游客身份不可点赞")
+        }
         guard AweClient.shared.session == .signedIn else { throw AweError.needsLogin }
         #if DEBUG
         if DebugInbox.isOn { return }
@@ -225,7 +287,7 @@ public final class LiveChat {
                 try? await Task.sleep(for: .milliseconds(350))
                 let n = min(self.taps, 15)
                 self.taps = 0
-                guard !Task.isCancelled, let web = self.page.web else { break }
+                guard !Task.isCancelled, let web = self.page?.web else { break }
                 let r = try? await web.callAsyncJavaScript(DYLiveScripts.like, arguments: ["count": n], contentWorld: .page) as? String
                 DYLiveModel.log("DDLIKE live n=\(n) \(r ?? "-")")
             }

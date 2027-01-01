@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 import AVFoundation
 import AweCore
+import Combine
 import UIKit
 
 /// 只负责显示画面。换播放器时新画面叠在旧画面上面，等它真有帧了才撤掉旧的，所以不会黑一下。
@@ -17,6 +18,9 @@ final class VideoView: UIView, PlayerSurface {
     func show(_ player: AVPlayer?) {
         guard let player else {
             ready = nil
+            liveReady = nil
+            layer.removeAnimation(forKey: "opacity")
+            alpha = 1
             // 画面层只有一份，可能已经给了别的页
             if stream?.superlayer === layer { stream?.removeFromSuperlayer() }
             stream = nil
@@ -41,14 +45,36 @@ final class VideoView: UIView, PlayerSurface {
     }
 
     private weak var stream: CALayer?
+    private var liveReady: AnyCancellable?
 
     func show(live l: CALayer) {
+        guard stream !== l || l.superlayer !== layer else { return }
         show(nil)
         stream = l
+        let display = l as? AVSampleBufferDisplayLayer
+        // 先在封面下调整播放层尺寸和裁切方式，避免从直播间的位置跳回预览。
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        alpha = display == nil ? 1 : 0
         l.frame = bounds
-        // 流里的直播卡片按比例留边，不铺满裁切（横屏直播才不会「太大」）；直播间是另一条路，不受影响
-        (l as? AVSampleBufferDisplayLayer)?.videoGravity = .resizeAspect
+        display?.videoGravity = .resizeAspect
         layer.addSublayer(l)
+        CATransaction.commit()
+        guard let display else { return }
+        liveReady = NotificationCenter.default.publisher(for: .AVSampleBufferDisplayLayerReadyForDisplayDidChange, object: display)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self, weak display] _ in
+                guard let self, let display, display.superlayer === self.layer, display.isReadyForDisplay else { return }
+                self.revealLive()
+            }
+        if display.isReadyForDisplay { revealLive() }
+    }
+
+    private func revealLive() {
+        liveReady = nil
+        UIView.animate(withDuration: UIAccessibility.isReduceMotionEnabled ? 0 : 0.34, delay: 0, options: [.curveEaseInOut, .allowUserInteraction]) {
+            self.alpha = 1
+        }
     }
 
     override func layoutSubviews() {

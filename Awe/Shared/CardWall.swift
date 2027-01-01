@@ -123,6 +123,23 @@ private struct PostCard: View {
     }
 }
 
+struct CardBadge: View {
+    static var followed: Self { Self(text: "已关注") }
+
+    let text: String
+
+    var body: some View {
+        Text(text)
+            .font(.system(size: 10, weight: .semibold))
+            .tracking(0.4)
+            .foregroundStyle(.black)
+            .padding(.horizontal, 8)
+            .frame(height: 18)
+            .background(.white, in: .capsule)
+            .fixedSize()
+    }
+}
+
 /// 卡片下半截：标题、头像昵称、右边一个数
 struct CardFoot: View {
     let title: String
@@ -130,6 +147,7 @@ struct CardFoot: View {
     let symbol: String
     let count: String
     var lines = 2
+    var showsFollow = false
     static let inset: CGFloat = 8, radius: CGFloat = 6, spacing: CGFloat = 7
     private static var byline: CGFloat { max(ceil(UIFont.preferredFont(forTextStyle: .caption1).lineHeight), 18) }
 
@@ -143,10 +161,11 @@ struct CardFoot: View {
                 RichText(title, size: 17).font(.subheadline.weight(.medium)).lineLimit(lines).multilineTextAlignment(.leading)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
-            HStack(spacing: 5) {
+            HStack(spacing: showsFollow ? 3 : 5) {
                 Avatar(url: author.avatar, size: 18)
                 Text(author.name).lineLimit(1)
-                Spacer(minLength: 4)
+                if showsFollow { CardBadge.followed }
+                Spacer(minLength: showsFollow ? 0 : 4)
                 if !count.isEmpty {
                     Image(systemName: symbol).imageScale(.medium)
                     Text(count).monospacedDigit().lineLimit(1).fixedSize()

@@ -9,9 +9,10 @@ struct SettingsScreen: View {
     @State private var cellular = QualityPreference[cellular: true]
     @State private var source = FeedSource.current
     @State private var cache: Int?
+    @State private var guest = LiveGuest.shared
     @AppStorage(Appearance.key) private var appearance = 0
-    @AppStorage(PlaybackSettings.immersiveKey) private var immersive = true
-    @AppStorage("play.autonext") private var autoNext = true
+    @AppStorage("play.autonext") private var autoNext = false
+    @AppStorage("live.background") private var liveBackground = false
 
     var body: some View {
         Form {
@@ -47,6 +48,33 @@ struct SettingsScreen: View {
                 Section("清晰度") {
                     picker("Wi-Fi", $wifi) { QualityPreference[cellular: false] = $0 }
                     picker("蜂窝网络", $cellular) { QualityPreference[cellular: true] = $0 }
+                }
+                Section {
+                    NavigationLink {
+                        GuestIdentityScreen()
+                    } label: {
+                        HStack {
+                            Text("游客身份")
+                            Spacer()
+                            Text(guest.isConfigured ? "已设置" : "未设置")
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    Toggle("以游客身份进入直播间", isOn: Binding(
+                        get: { guest.entryEnabled },
+                        set: { guest.setEntryEnabled($0) }
+                    ))
+                    .tint(.green)
+                    .disabled(!guest.isConfigured)
+                    Toggle("进入直播间后默认后台播放", isOn: $liveBackground)
+                        .tint(.green)
+                } header: {
+                    Text("直播")
+                } footer: {
+                    Text((guest.isConfigured
+                          ? "每次进入直播间默认使用游客身份；关闭后默认使用账号身份。\n进入直播间后可在顶部切换当前房间身份。"
+                          : "先在「游客身份」中获取独立游客 ttwid，获取后会自动开启。")
+                         + "\n开启「进入直播间后默认后台播放」后，进入直播间再回到主屏幕，直播音频会继续播放。")
                 }
                 danmaku
                 Section("存储") {

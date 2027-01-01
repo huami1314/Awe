@@ -178,7 +178,7 @@ struct AuthorScreen: View {
 
     private func openLive(_ room: LiveRoom) {
         LiveLineup.rooms = [room]
-        router.open(.live(room, "profile-live", zoom))
+        router.open(.live(room, profile: zoom))
     }
 }
 

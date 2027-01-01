@@ -7,7 +7,7 @@ struct LiveChatList: View {
     let chat: LiveChat
     /// 正在往回翻时定住的那一刻
     @State private var held: [LiveChat.Message]?
-    @State private var isTouching = false
+    @Binding var isTouching: Bool
     @State private var position = ScrollPosition(edge: .bottom)
 
     private var missed: Int {
@@ -29,10 +29,13 @@ struct LiveChatList: View {
             .scrollIndicators(.hidden)
             .defaultScrollAnchor(.bottom)
             .scrollPosition($position)
-            .scrollBounceBehavior(.basedOnSize)
+            .scrollBounceBehavior(.always, axes: .vertical)
             .onChange(of: chat.messages.last, initial: true) { if held == nil, !isTouching { position.scrollTo(edge: .bottom) } }
             .onScrollGeometryChange(for: CGFloat.self) { $0.containerSize.height } action: { _, _ in if held == nil { position.scrollTo(edge: .bottom) } }
-            .onScrollPhaseChange { _, phase in isTouching = phase == .tracking || phase == .interacting || phase == .decelerating }
+            .onScrollPhaseChange { _, phase in
+                isTouching = phase == .tracking || phase == .interacting || phase == .decelerating
+            }
+            .onDisappear { isTouching = false }
             .onScrollGeometryChange(for: Bool.self) { $0.contentOffset.y + $0.containerSize.height > $0.contentSize.height - 24 } action: { _, atEnd in
                 if atEnd { held = nil } else if isTouching, held == nil { held = chat.messages }
             }

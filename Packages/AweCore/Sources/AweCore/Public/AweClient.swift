@@ -17,8 +17,18 @@ public final class AweClient {
     /// 登录、退出或换号都会 +1，列表据此重新拉取
     public private(set) var generation = 0
 
+    // 让直播卡片能观察到本次登录期间在直播间、作品或主页完成的关注操作。
+    private var followStates: [String: Bool] = [:]
+
+    public func showsLiveFollow(for author: Author) -> Bool {
+        guard session == .signedIn else { return false }
+        return author.secUid.flatMap { followStates[$0] }
+            ?? author.uid.flatMap { followStates[$0] } ?? author.isFollowed
+    }
+
     @ObservationIgnored let bridge = DouyinBridge()
     @ObservationIgnored private var lastReported: String?
+    @ObservationIgnored private var resolvedLiveRooms: [String: (room: LiveRoom, at: Date)] = [:]
 
     private init() {
         NotificationCenter.default.addObserver(forName: .aweSessionChanged, object: nil, queue: .main) { [weak self] _ in
@@ -61,6 +71,8 @@ public final class AweClient {
     private func sessionChanged() async {
         DYNativeCookies.invalidate()
         bridge.reload()
+        resolvedLiveRooms.removeAll()
+        followStates.removeAll()
         Resume.clear()
         Inbox.shared.reset()
         me = nil
@@ -212,6 +224,7 @@ public final class AweClient {
                 self.bridge.rememberFollow(author.raw, followed: false)
             }
         }
+        followStates = bridge.authorFollowStates
     }
 
     // MARK: 评论
@@ -343,14 +356,15 @@ public final class AweClient {
 
     /// 直播排成一条流来刷：每页是一个直播间的画面，点进去才是直播间
     public func livePosts(reset: Bool) async throws -> [Post] {
-        try await wrap {
+        let session = generation
+        return try await wrap {
             await DYGuest.ensure()
             return try await self.bridge.fetchLive(reset: reset).filter { !$0.isAudioOnly && !$0.liveStreams.isEmpty }.map { r in
                 Post(DYAweme(id: "live_\(r.id)", desc: r.title, width: r.portrait ? 1080 : 1920, height: r.portrait ? 1920 : 1080, duration: 0, play: nil, cover: r.cover, images: [],
                              author: .init(name: r.owner, avatar: r.avatar, secUid: r.ownerSec, uid: r.ownerUID, follow: r.ownerFollow),
                              stats: .init(digg: 0, comment: 0, collect: 0, share: 0), music: "", isCollect: nil, awemeType: 101,
                              live: .init(roomID: r.id, webRid: r.webRid, title: r.title, owner: r.owner, avatar: r.avatar, cover: r.cover, viewers: r.viewers,
-                                         hls: r.hls, flv: r.flv ?? [:], portrait: r.portrait, def: r.def, ownerSec: r.ownerSec, ownerUID: r.ownerUID, ownerFollow: r.ownerFollow)))
+                                         hls: r.hls, flv: r.flv ?? [:], portrait: r.portrait, def: r.def, ownerSec: r.ownerSec, ownerUID: r.ownerUID, ownerFollow: r.ownerFollow)), sessionGeneration: session)
             }
         }
     }
@@ -368,11 +382,31 @@ public final class AweClient {
     }
 
     /// 关注列表里的房间只有封面没有播放地址，点开时再取
-    public func resolve(_ room: LiveRoom) async throws -> LiveRoom {
-        guard room.streams.isEmpty else { return room }
+    public func resolve(_ room: LiveRoom, identity: LiveIdentity = .account, refresh: Bool = false) async throws -> LiveRoom {
+        // 配置了独立游客身份时，游客直播间按游客数据仓重新解析线路，不复用账号列表里的流地址
+        if identity == .guest, LiveGuest.shared.isConfigured {
+            guard let resolved = await DYLiveGuestRuntime.shared.resolve(webRid: room.webRid, refresh: refresh) else {
+                throw AweError.failed("无法以游客身份进入直播间")
+            }
+            return resolved
+        }
+        if !room.streams.isEmpty, !refresh || room.webRid.isEmpty { return room }
+        let key = "\(identity.rawValue)|\(room.id)"
+        if !refresh, let hit = resolvedLiveRooms[key], Date.now.timeIntervalSince(hit.at) < 120 { return hit.room }
         let r = await bridge.resolveFollowRoom(webRid: room.webRid)
-        guard let first = r.items.first else { throw AweError.failed("直播已结束") }
-        return LiveRoom(first)
+        guard let first = r.items.first else {
+            if refresh, r.kind == .requestFailed, !room.streams.isEmpty { return room }
+            throw AweError.failed("直播已结束")
+        }
+        let resolved = LiveRoom(first)
+        resolvedLiveRooms[key] = (resolved, .now)
+        return resolved
+    }
+
+    /// 直播页出现时预热游客直播签名页，缩短点进直播间的时间
+    public func warmUpLiveEntry() {
+        guard LiveGuest.shared.defaultIdentity(session: session) == .guest, LiveGuest.shared.isConfigured else { return }
+        Task { await DYLiveGuestRuntime.shared.warmUp() }
     }
 
     // MARK: 消息

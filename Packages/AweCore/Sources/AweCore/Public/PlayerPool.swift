@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 import AVFoundation
+import Combine
 import Observation
 import UIKit
 
@@ -68,7 +69,8 @@ public final class PlayerPool {
         guard let s = slot(currentID) else { return }
         // 小窗里暂停再播，用的是这个速度
         s.player.defaultRate = effectiveRate
-        if s.leads, !userPaused { s.sound?.lead(at: nil, rate: effectiveRate) }
+        guard !suspended, !userPaused else { return }
+        if s.leads { s.sound?.lead(at: nil, rate: effectiveRate) }
         guard s.player.rate > 0 else { return }
         s.player.rate = effectiveRate
         danmaku { $0.toggled(s.player.currentTime().seconds, playing: true, rate: Double(effectiveRate)) }
@@ -87,21 +89,52 @@ public final class PlayerPool {
     @ObservationIgnored private var stalled: Task<Void, Never>?
     /// 流里的直播：同时只连当前这一间
     @ObservationIgnored private lazy var live = LivePlayer()
+    @ObservationIgnored private var liveHandedOff = false
+    @ObservationIgnored private weak var liveSurface: PlayerSurface?
     @ObservationIgnored private var tuning: Task<Void, Never>?
+    private var previewIdentity: LiveIdentity { LiveGuest.shared.defaultIdentity(session: AweClient.shared.session) }
+
     private func tune(_ room: LiveRoom?) {
+        guard !liveHandedOff else { return }
+        if let room, live.isActive(for: room.id, identity: previewIdentity) { return }
         tuning?.cancel()
         tuning = nil
-        guard let room else { live.close(); return }
+        live.close()
+        guard let room else { return }
         tuning = Task { [weak self] in
             // 只是划过去的不连
             try? await Task.sleep(for: .milliseconds(250))
-            if !Task.isCancelled, let self, !self.suspended { await self.live.open(room) }
+            if !Task.isCancelled, let self, !self.suspended, !self.liveHandedOff {
+                await self.live.open(room, identity: self.previewIdentity)
+                if !Task.isCancelled, !self.liveHandedOff, self.live.audioUnavailable { self.interrupt() }
+            }
         }
+    }
+
+    /// 预览尚未开播也要保留交接关系，避免返回动画中提前开流。
+    public func handOffLivePreview(for room: LiveRoom) -> LivePlayer? {
+        guard !liveHandedOff, !interrupted, !userPaused, let id = currentID, posts[id]?.live?.id == room.id else { return nil }
+        if !live.isActive(for: room.id, identity: previewIdentity) { tune(nil) }
+        liveHandedOff = true
+        return live
+    }
+
+    public func finishLivePreviewHandoff() {
+        liveHandedOff = false
+        guard let id = currentID, let room = posts[id]?.live else { tune(nil); return }
+        liveSurface?.show(live: live.layer)
+        if !suspended { tune(room) }
+        else if !live.isActive(for: room.id, identity: previewIdentity) { tune(nil) }
     }
     @ObservationIgnored private var userPaused = false
     /// 界面不在前面（进了别的页、切到后台）
     @ObservationIgnored private var isCovered = false
-    @ObservationIgnored private var suspended: Bool { isCovered && !listens }
+    @ObservationIgnored private var covered: Bool { isCovered && !listens }
+    @ObservationIgnored private var suspended: Bool { covered || interrupted }
+    @ObservationIgnored private var audioReady = false
+    @ObservationIgnored private var interrupted = false
+    @ObservationIgnored private var recovery: Task<Void, Never>?
+    @ObservationIgnored private var audioObservers = Set<AnyCancellable>()
     /// 「听」的页面在前面：别的页盖住了、回了桌面都接着放
     @ObservationIgnored public var listens = false {
         didSet {
@@ -147,12 +180,19 @@ public final class PlayerPool {
 
     public init() {
         for s in slots { configure(s.player) }
+        AudioSession.events.sink { [weak self] event in
+            self?.handleAudio(event)
+        }.store(in: &audioObservers)
+        NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification).sink { [weak self] _ in
+            self?.recoverAudio()
+        }.store(in: &audioObservers)
         #if DEBUG
         SoundTrack.log = { DYLiveModel.log("DDSOUND " + $0) }
         #endif
     }
 
     deinit {
+        recovery?.cancel()
         DYStreamStore.shared.setKept(nil, owner: ObjectIdentifier(self))
     }
 
@@ -196,6 +236,9 @@ public final class PlayerPool {
 
     /// 一条都不留（离开这一页时）
     public func stop() {
+        cancelRecovery()
+        interrupted = false
+        audioReady = false
         leave(currentID)
         currentID = nil
         slots.forEach(release)
@@ -203,7 +246,13 @@ public final class PlayerPool {
     }
 
     public func attach(_ surface: PlayerSurface, to id: String) {
-        if posts[id]?.live != nil { if id == currentID { surface.show(live: live.layer) }; return }
+        if posts[id]?.live != nil {
+            guard id == currentID else { return }
+            liveSurface = surface
+            // 交互式返回可能取消。直播间归还之前，预览不能抢走主显示层。
+            if !liveHandedOff { surface.show(live: live.layer) }
+            return
+        }
         guard let s = slot(id) else { surface.show(nil); return }
         // 画面只能归一边：这块以前给过别条的，或者这条以前在别处的，都先放手
         for o in slots where o !== s && o.surface === surface { o.surface = nil }
@@ -304,6 +353,7 @@ public final class PlayerPool {
 
     /// 放完一遍：外面不管就从头再来
     private func finished(_ s: Slot) {
+        guard !suspended, !userPaused else { return }
         if onFinish?() == true { return }
         if s.leads { s.sound?.lead(at: 0, rate: effectiveRate); return }
         if onReachEnd?() == true { return }
@@ -314,7 +364,7 @@ public final class PlayerPool {
     /// 小窗里当前这条放完：在同一个播放器里换成下一条，小窗不中断。只给视频用。
     /// 小窗绑死在当前这个 AVPlayer 的图层上，所以不能像平时那样切到别的槽，只能原地换片。
     public func pipAdvance(to next: Post) {
-        guard next.live == nil, !next.isGallery,
+        guard !suspended, !userPaused, next.live == nil, !next.isGallery,
               let oldID = currentID, let s = slot(oldID),
               let item = makeItem(next) else { return }
         // 下一条若预热在别的槽里，先撤掉，腾给小窗这个播放器
@@ -397,7 +447,8 @@ public final class PlayerPool {
         userPaused = false
         clock.time = positions[post.id] ?? 0
         clock.duration = post.live == nil && !post.isGallery ? post.duration : 0
-        clock.isPaused = false
+        clock.isPaused = interrupted
+        if interrupted { onPause?(true) }
         clock.quality = DYVideoQuality.override(for: post.id).map(Quality.lines) ?? .auto
         clock.pendingQuality = nil
         if post.isGallery, post.live == nil {
@@ -423,7 +474,7 @@ public final class PlayerPool {
         status = nil
         stalled?.cancel()
         if clock.pageCount > 0 { slides.leave() }
-        if let id, posts[id]?.live != nil { tune(nil); return }
+        if let id, posts[id]?.live != nil { liveSurface = nil; tune(nil); return }
         guard let id, let s = slot(id) else { return }
         rejoining?.cancel()
         pacing?.cancel()
@@ -483,7 +534,7 @@ public final class PlayerPool {
         stalled = Task { [weak self] in
             while true {
                 try? await Task.sleep(for: .milliseconds(300))
-                guard !Task.isCancelled, let self, self.currentID == id, player.timeControlStatus == .waitingToPlayAtSpecifiedRate, let item = player.currentItem else { return }
+                guard !Task.isCancelled, let self, !self.suspended, !self.userPaused, self.currentID == id, player.timeControlStatus == .waitingToPlayAtSpecifiedRate, let item = player.currentItem else { return }
                 let now = player.currentTime(), end = item.loadedTimeRanges.map(\.timeRangeValue).first { $0.containsTime(now) }?.end.seconds ?? now.seconds
                 DYStreamStore.shared.setBuffered(id, end - now.seconds)
                 if end - now.seconds > 3 || end > item.duration.seconds - 0.5 { player.playImmediately(atRate: self.effectiveRate); return }
@@ -493,8 +544,13 @@ public final class PlayerPool {
 
     private func start(_ s: Slot) {
         // 声音归谁出还没定，定下来会再来一次
-        guard s.settling == nil else { return }
-        DispatchQueue.global(qos: .userInitiated).async { AudioSession.activate() }
+        guard !suspended, !userPaused, s.settling == nil else { return }
+        // 第一次开播也可能正好在通话中，确认会话可用之后再启动时钟。
+        if !audioReady {
+            interrupted = true
+            recoverAudio()
+            return
+        }
         s.player.defaultRate = effectiveRate
         if s.leads || isAway, s.sound != nil {
             rejoining?.cancel()
@@ -506,10 +562,60 @@ public final class PlayerPool {
         if let timebase = s.player.currentItem?.timebase { s.sound?.follow(timebase) }
     }
 
-    public func togglePause() { userPaused ? resume() : pause() }
+    // 系统暂停独立于用户意图。失活可能先于来电通知，不能按此刻的 rate 判断之前是否在播。
+    private func handleAudio(_ event: AudioSession.Event) {
+        guard currentID != nil, !liveHandedOff else { return }
+        switch event {
+        case .interrupted:
+            audioReady = false
+            interrupt()
+        case .ended(let shouldResume):
+            if shouldResume || UIApplication.shared.applicationState == .active { recoverAudio() }
+        case .outputLost:
+            audioReady = false
+            if !covered || interrupted { pause() }
+        }
+    }
+
+    private func interrupt() {
+        guard !userPaused else { return }
+        cancelRecovery()
+        interrupted = true
+        stopPlayback()
+    }
+
+    private func cancelRecovery() {
+        recovery?.cancel()
+        recovery = nil
+    }
+
+    private func recoverAudio(manual: Bool = false) {
+        guard interrupted, !covered, !userPaused, !liveHandedOff, currentID != nil, recovery == nil else { return }
+        recovery = Task { [weak self] in
+            let active = await AudioSession.reactivate()
+            guard !Task.isCancelled, let self else { return }
+            self.recovery = nil
+            guard !self.covered, !self.userPaused, !self.liveHandedOff else { return }
+            self.audioReady = active
+            guard active else { self.stopPlayback(); return }
+            self.interrupted = false
+            self.clock.isPaused = false
+            self.onPause?(false)
+            self.suspensionChanged(manual: manual)
+        }
+    }
+
+    public func togglePause() { clock.isPaused ? resume() : pause() }
 
     public func pause() {
+        cancelRecovery()
+        interrupted = false
         userPaused = true
+        stopPlayback()
+    }
+
+    private func stopPlayback() {
+        if let id = currentID, posts[id]?.live != nil { tune(nil) }
         clock.isPaused = true
         onPause?(true)
         if clock.pageCount > 0 { slides.run(false) }
@@ -525,12 +631,10 @@ public final class PlayerPool {
     }
 
     public func resume() {
+        guard currentID != nil, clock.isPaused else { return }
         userPaused = false
-        clock.isPaused = false
-        onPause?(false)
-        if clock.pageCount > 0, !suspended { slides.resume() }
-        if listens { AudioSession.reactivate() }
-        if !suspended, let s = slot(currentID) { start(s) }
+        interrupted = true
+        recoverAudio(manual: true)
     }
 
     /// 在系统小窗里按过暂停或播放，回来跟上
@@ -559,7 +663,7 @@ public final class PlayerPool {
         rejoining?.cancel()
         guard let s = slot(currentID), posts[s.postID ?? ""]?.isGallery == false else { return }
         if on {
-            if s.sound != nil, !s.leads, !userPaused { lead(s, from: s.player.currentTime().seconds) }
+            if s.sound != nil, !s.leads, !suspended, !userPaused { lead(s, from: s.player.currentTime().seconds) }
             if s.leads { s.player.pause() } else { s.player.audiovisualBackgroundPlaybackPolicy = .continuesIfPossible }
             s.surface?.show(nil)
         } else {
@@ -596,7 +700,7 @@ public final class PlayerPool {
                 guard !Task.isCancelled, self.currentID == id else { return false }
                 return s.leads && s.sound === sound
             }
-            let pausedNow = self.userPaused, rate = Double(self.effectiveRate)
+            let pausedNow = self.userPaused || self.suspended, rate = Double(self.effectiveRate)
             let target = sound.time + (pausedNow ? 0 : 0.5 * rate)
             await s.player.seek(to: CMTime(seconds: target, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
             guard holds() else { return }
@@ -618,15 +722,19 @@ public final class PlayerPool {
     /// 界面被盖住或回到前面。用户自己暂停的，回来仍是暂停
     public func setSuspended(_ on: Bool) {
         guard isCovered != on else { return }
-        let was = suspended
         isCovered = on
-        if suspended != was { suspensionChanged() }
+        if !listens { suspensionChanged() }
     }
 
-    private func suspensionChanged() {
+    private func suspensionChanged(manual: Bool = false) {
+        if liveHandedOff { return }
+        if covered { cancelRecovery() }
+        if interrupted, !covered { recoverAudio(); return }
         let on = suspended
-        if let id = currentID, let room = posts[id]?.live { tune(on ? nil : room); return }
-        if clock.pageCount > 0, on || !userPaused { slides.run(!on) }
+        if let id = currentID, let room = posts[id]?.live { tune(on || userPaused ? nil : room); return }
+        if clock.pageCount > 0, on || !userPaused {
+            if manual, !on { slides.resume() } else { slides.run(!on) }
+        }
         guard let s = slot(currentID) else { return }
         if on { halt(s) } else if !userPaused { start(s) }
     }
@@ -644,7 +752,7 @@ public final class PlayerPool {
         danmaku { $0.seek(seconds, playing: false, rate: Double(effectiveRate)) }
         if let s = slot(currentID), s.leads {
             rejoining?.cancel()
-            if final { s.sound?.lead(at: seconds, rate: userPaused ? 0 : effectiveRate); if !isAway { rejoin(s) } }
+            if final { s.sound?.lead(at: seconds, rate: userPaused || suspended ? 0 : effectiveRate); if !isAway { rejoin(s) } }
             return
         }
         guard !isSeeking else { return }

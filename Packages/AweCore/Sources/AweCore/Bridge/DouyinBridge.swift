@@ -356,7 +356,7 @@ final class DouyinBridge: NSObject, ObservableObject, WKNavigationDelegate {
     private(set) var webIfLoaded: WKWebView?
     var web: WKWebView {
         if let webIfLoaded { return webIfLoaded }
-        let w = Self.makeWeb()
+        let w = makeWeb()
         webIfLoaded = w
         w.navigationDelegate = self
         Self.attach(w)
@@ -400,6 +400,10 @@ final class DouyinBridge: NSObject, ObservableObject, WKNavigationDelegate {
 
     private let startURL: URL
     private var liveContext: DouyinBridge?
+    private let dataStore: WKWebsiteDataStore
+    private let loginHelpers: Bool
+    /// 游客专用签名页：只用游客数据仓，不走原生账号请求引擎
+    private let guestOnly: Bool
 
     override convenience init() {
         self.init(startURL: URL(string: "https://www.douyin.com/jingxuan")!)
@@ -408,27 +412,45 @@ final class DouyinBridge: NSObject, ObservableObject, WKNavigationDelegate {
     /// 主签名页（App 里第一个按默认地址建的桥）：转发面板的「复制短链」、收藏后的「加入收藏夹」这些没有直接拿到桥的地方用
     static weak var primary: DouyinBridge?
 
-    init(startURL: URL) {
+    init(startURL: URL, dataStore: WKWebsiteDataStore? = nil,
+         loginHelpers: Bool = true, guestOnly: Bool = false) {
         self.startURL = startURL
+        self.dataStore = dataStore ?? .default()
+        self.loginHelpers = loginHelpers
+        self.guestOnly = guestOnly
         super.init()
-        if Self.primary == nil, startURL.host == "www.douyin.com" { Self.primary = self }
+        if Self.primary == nil, startURL.host == "www.douyin.com", loginHelpers, !guestOnly { Self.primary = self }
     }
 
-    private static func makeWeb() -> WKWebView {
+    private func makeWeb() -> WKWebView {
         let cfg = WKWebViewConfiguration()
-        cfg.websiteDataStore = .default()
+        cfg.websiteDataStore = dataStore
         // 隐藏签名页只要接口，不要视频：⚠️ 不能设 allowsInlineMediaPlayback=false——
         // 抖音页自动播放时会弹系统全屏播放器盖住整个原生界面。改成允许内联 + 脚本禁掉所有媒体播放
         cfg.mediaTypesRequiringUserActionForPlayback = .all
         cfg.allowsInlineMediaPlayback = true
         cfg.allowsPictureInPictureMediaPlayback = false
-        cfg.userContentController.addUserScript(WKUserScript(source: noMediaJS, injectionTime: .atDocumentStart, forMainFrameOnly: false))
-        DYTrustLogin.install(in: cfg)   // 签名页上弹「是否保存登录信息？」也默认点「保存」
-        DYLogoutBlock.install(in: cfg)  // 后台签名页无人操作，不许它自己调抖音登出
-        cfg.userContentController.addUserScript(WKUserScript(source: beatWatchJS, injectionTime: .atDocumentStart, forMainFrameOnly: true))
+        cfg.userContentController.addUserScript(WKUserScript(source: Self.noMediaJS, injectionTime: .atDocumentStart, forMainFrameOnly: false))
+        if loginHelpers {
+            DYTrustLogin.install(in: cfg)   // 签名页上弹「是否保存登录信息？」也默认点「保存」
+            DYLogoutBlock.install(in: cfg)  // 后台签名页无人操作，不许它自己调抖音登出
+        }
+        cfg.userContentController.addUserScript(WKUserScript(source: Self.beatWatchJS, injectionTime: .atDocumentStart, forMainFrameOnly: true))
         let w = WKWebView(frame: CGRect(x: 0, y: 0, width: 1200, height: 800), configuration: cfg)
         w.customUserAgent = DouyinWeb.userAgent
         return w
+    }
+
+    /// 关掉这个签名页（仅游客数据仓的临时签名页用）
+    func disposePage() {
+        guard let w = webIfLoaded else { return }
+        w.navigationDelegate = nil
+        w.stopLoading()
+        w.removeFromSuperview()
+        webIfLoaded = nil
+        ready = false
+        signReady = false
+        pageDead = false
     }
 
     func reload() {
@@ -692,8 +714,9 @@ final class DouyinBridge: NSObject, ObservableObject, WKNavigationDelegate {
     func call(_ body: String, args: [String: Any], attempts: Int = 3) async throws -> Data {
         let isWrite = DYNativeJS.isWrite(body)
         let hasNativeTicket = DYNativeTicket.hasTicket
+        let useNative = !guestOnly
         // 读脚本和原生登录的写脚本优先在原生引擎里跑；原生票据写失败时绝不回落到 Safari 网页，防止双端环境混用伤登录态
-        if DYNative.enabled, let name = DYNativeJS.name(of: body) {
+        if useNative, DYNative.enabled, let name = DYNativeJS.name(of: body) {
             let started = Date()
             if let s = await DYNativeJS.shared.run(prelude: Self.requestJS, body: body, args: args, name: name),
                let d = s.data(using: .utf8) {
@@ -704,7 +727,7 @@ final class DouyinBridge: NSObject, ObservableObject, WKNavigationDelegate {
                 DYLiveModel.log("DDNATIVEJS failed name=\(name)")
                 throw DYError.bad("加载失败，请稍后重试")
             }
-        } else if DYNative.nativeOnly, !DYNativeJS.isPageOnly(body), !isWrite {
+        } else if useNative, DYNative.nativeOnly, !DYNativeJS.isPageOnly(body), !isWrite {
             // 这段脚本依赖网页（DOM / 页面 SDK），原生跑不了：只走原生模式下照实报出来
             let tag = body.range(of: #"/(aweme|webcast|web)/v\d/[a-zA-Z0-9_/]+"#, options: .regularExpression).map { String(body[$0]) } ?? "页面脚本"
             DYLiveModel.log("DDNATIVEJS needs-page \(tag)")
@@ -995,6 +1018,11 @@ final class DouyinBridge: NSObject, ObservableObject, WKNavigationDelegate {
     }
 
     private func performFollowRoom(_ webRid: String) async -> DYFollowLiveResult {
+        await fetchRoomDetail(webRid: webRid)
+    }
+
+    /// 只查这一间直播间的详情和播放线路（可用游客数据仓上的签名页调用）
+    func fetchRoomDetail(webRid: String) async -> DYFollowLiveResult {
         let started = ProcessInfo.processInfo.systemUptime
         let data: Data
         do { data = try await call(DYFollowLiveScripts.room, args: ["rid": webRid], attempts: 1) }
