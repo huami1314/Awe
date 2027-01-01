@@ -5,7 +5,7 @@ import Foundation
 enum PlaybackSettings {
     static let immersiveKey = "playback.immersive"
     /// 完全沉浸：清屏再进一步，全部界面、玻璃条与状态栏都隐藏
-    static var immersive: Bool { UserDefaults.standard.object(forKey: immersiveKey) as? Bool ?? true }
+    static var immersive: Bool { UserDefaults.standard.object(forKey: immersiveKey) as? Bool ?? false }
 }
 
 /// 临时开关。相关功能修好后把这里打开即可。

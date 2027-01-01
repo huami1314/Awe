@@ -349,11 +349,10 @@ final class FeedPagerController: UIViewController, UICollectionViewDelegate {
     }
 }
 
-/// 自动连播：设置里的开关，看视频时一条放完翻下一条。默认开，
-/// 明确关过的人（键已存在）保持关
+/// 自动连播：设置里的开关，看视频时一条放完翻下一条。默认关
 enum AutoPlay {
     static var on: Bool {
-        get { UserDefaults.standard.object(forKey: "play.autonext") as? Bool ?? true }
+        get { UserDefaults.standard.object(forKey: "play.autonext") as? Bool ?? false }
         set { UserDefaults.standard.set(newValue, forKey: "play.autonext") }
     }
 }

@@ -34,8 +34,8 @@ final class FeedCell: UICollectionViewCell {
 
     var onTap: ((CGPoint) -> Void)?
     /// 双指点按进/出完全沉浸
-    var onTwoTap: (() -> Void)?
-    var isImmersive = false
+    var onTwoTap: (() -> Void)? { didSet { zoom.onExitImmersive = onTwoTap } }
+    var isImmersive = false { didSet { zoom.isImmersive = isImmersive } }
     var onDoubleTap: ((CGPoint) -> Void)?
 
     override init(frame: CGRect) {
@@ -59,7 +59,9 @@ final class FeedCell: UICollectionViewCell {
         poke.onPoke = { [weak self] at in self.map { $0.onDoubleTap?($0.convert(at, from: nil)) } }
         let single = UITapGestureRecognizer(target: self, action: #selector(tapped))
         single.require(toFail: double)
-        [double, single, poke].forEach(contentView.addGestureRecognizer)
+        let twoTap = UITapGestureRecognizer(target: self, action: #selector(twoTapped))
+        twoTap.numberOfTouchesRequired = 2
+        [double, single, poke, twoTap].forEach(contentView.addGestureRecognizer)
     }
 
     required init?(coder: NSCoder) { fatalError() }

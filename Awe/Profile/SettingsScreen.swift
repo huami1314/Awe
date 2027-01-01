@@ -11,6 +11,7 @@ struct SettingsScreen: View {
     @State private var cache: Int?
     @State private var guest = LiveGuest.shared
     @AppStorage(Appearance.key) private var appearance = 0
+    @AppStorage(PlaybackSettings.immersiveKey) private var immersive = false
     @AppStorage("play.autonext") private var autoNext = false
     @AppStorage("live.background") private var liveBackground = false
 
@@ -25,11 +26,10 @@ struct SettingsScreen: View {
                 }
                 Section {
                     Toggle("完全沉浸", isOn: $immersive).tint(.green)
-                    Toggle("自动连播", isOn: $autoNext).tint(.green)
                 } header: {
                     Text("播放")
                 } footer: {
-                    Text("完全沉浸：双指点按后隐藏全部界面、玻璃条与状态栏，只剩画面；双指点按或捏回退出。自动连播：视频播完自动翻到下一条，完全沉浸时也连播。")
+                    Text("完全沉浸：双指点按后隐藏全部界面、玻璃条与状态栏，只剩画面；双指点按或捏回退出。自动连播开着时，完全沉浸里也连播。")
                 }
                 Section {
                     Picker("推荐来源", selection: $source) {

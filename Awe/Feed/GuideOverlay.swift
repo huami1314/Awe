@@ -5,6 +5,7 @@ import SwiftUI
 struct GuideOverlay: View {
     let done: () -> Void
     @State private var shown = false
+    @AppStorage(PlaybackSettings.immersiveKey) private var immersive = false
 
     var body: some View {
         ZStack {
@@ -13,7 +14,7 @@ struct GuideOverlay: View {
                 Text("快速上手").font(.title3.weight(.semibold)).frame(maxWidth: .infinity, alignment: .center)
                 row("arrow.up.left.and.arrow.down.right", "视频中双指张开", "进入清屏，捏合退出清屏")
                 row("pip.enter", "清屏后回到桌面", "用画中画继续播放视频")
-                row("hand.tap", "双指点按", "完全沉浸，隐藏全部界面与状态栏，再点按退出")
+                if immersive { row("hand.tap", "双指点按", "完全沉浸，隐藏全部界面与状态栏，再点按退出") }
                 row("square.grid.2x2", "全屏时双指捏合", "进入双列卡片")
                 row("arrow.up.left.and.arrow.down.right", "双列时双指张开", "回到当前频道全屏播放")
                 row("arrow.left.and.right", "左右滑动", "切换频道")
