@@ -41,7 +41,7 @@ final class FeedModel: Hashable {
     @ObservationIgnored var isShown = false
 
     /// 往前或往后翻一条
-    @ObservationIgnored var onStep: ((Int) -> Void)?
+    @ObservationIgnored var onStep: ((Int) -> Bool)?
     /// 把放大的画面还原
     @ObservationIgnored var onUnzoom: (() -> Void)?
 

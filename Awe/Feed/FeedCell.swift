@@ -39,7 +39,7 @@ final class FeedCell: UICollectionViewCell {
         super.init(frame: frame)
         contentView.backgroundColor = AmbientView.base
         contentView.clipsToBounds = true
-        cover.contentMode = .scaleAspectFill
+        video.gravity = .resizeAspectFill
         cover.clipsToBounds = true
         card.clipsToBounds = true
         card.isUserInteractionEnabled = false
@@ -68,8 +68,17 @@ final class FeedCell: UICollectionViewCell {
         post = p
         unzoom(animated: false)
         video.show(nil)
-        cover.load(p.isGallery ? nil : p.live?.cover ?? p.cover, pixels: 1280)
+        let live = p.live != nil
+        contentView.backgroundColor = AmbientView.base
+        ambient.isHidden = false
         ambient.show(p.poster)
+        cover.alpha = 1
+        video.onLiveReady = { [weak self] in
+            guard let self, self.post?.id == p.id else { return }
+            UIView.animate(withDuration: 0.22) { self.cover.alpha = 0 }
+        }
+        cover.contentMode = live ? .scaleAspectFit : .scaleAspectFill
+        cover.load(p.isGallery ? nil : p.live?.cover ?? p.cover, pixels: 1280)
         gallery.isHidden = !p.isGallery
         gallery.show(p.isGallery ? p : nil)
         video.isHidden = p.isGallery
@@ -101,6 +110,24 @@ final class FeedCell: UICollectionViewCell {
         zoomer.bounds = bounds
         zoomer.center = CGPoint(x: bounds.midX, y: bounds.midY)
         let stage = stageRect
+        if post?.live != nil {
+            // 竖屏刷到横屏直播时，把画面中轴放在 44% 屏高处，和信息流里的横屏视频保持同一视觉重心。
+            // 只移动信息流预览；进入直播间后仍使用直播间自己的布局。
+            let liftsPreview = obstruction == 0 && stage.height > stage.width && post?.live?.isPortrait == false
+            let targetMidY = stage.minY + stage.height * 0.44
+            let liveStage = liftsPreview
+                ? stage.offsetBy(dx: 0, dy: targetMidY - stage.midY)
+                : stage
+            card.frame = liveStage
+            canvas.transform = .identity
+            canvas.frame = card.bounds
+            cover.frame = canvas.bounds
+            video.frame = canvas.bounds
+            zoom.mediaFrame = liveStage
+            pauseMark.sizeToFit()
+            pauseMark.center = CGPoint(x: liveStage.midX, y: liveStage.midY)
+            return
+        }
         if post?.isGallery == true {
             gallery.frame = CGRect(x: 0, y: stage.minY, width: stage.width + systemRight, height: stage.height)
             gallery.place = { [weak self] aspect in
@@ -119,7 +146,6 @@ final class FeedCell: UICollectionViewCell {
             canvas.bounds.size = full
             cover.frame = canvas.bounds
             video.frame = canvas.bounds
-            video.gravity = .resizeAspectFill
         }
         canvas.center = CGPoint(x: r.width / 2, y: r.height / 2)
         let k = fill(r.size).width / max(canvas.bounds.width, 1)
@@ -172,8 +198,9 @@ final class FeedCell: UICollectionViewCell {
     /// 比例不变，最多裁掉一成来铺满。
     /// strip 是右边系统竖排栏的宽度：先试着连它底下一起铺满，不行再铺满它左边；都不行就顶到边，不裁或者裁一成能差不多铺满才裁。
     static func mediaSize(_ post: Post, in box: CGSize, strip: CGFloat = 0, cropping: Bool = true) -> CGSize {
+        if post.live != nil { return CGSize(width: box.width - strip, height: box.height) }
         // 每张图比例不一样，玻璃条不跟着变，一直按铺满算
-        post.isGallery ? box : mediaSize(aspect: CGFloat(post.aspect), in: box, strip: strip, cropping: cropping)
+        return post.isGallery ? box : mediaSize(aspect: CGFloat(post.aspect), in: box, strip: strip, cropping: cropping)
     }
 
     static func mediaSize(aspect a: CGFloat, in box: CGSize, strip: CGFloat = 0, cropping: Bool = true) -> CGSize {

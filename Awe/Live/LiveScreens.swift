@@ -17,7 +17,10 @@ struct LiveGrid: View {
                 ForEach(rooms) { r in
                     Button { LiveLineup.rooms = rooms; router.open(.live(r)) } label: { card(r) }
                         .buttonStyle(.plain)
-                        .onAppear { if r.id == rooms.last?.id { Task { await load(reset: false) } } }
+                        .onAppear {
+                            client.prefetchLive([r])
+                            if r.id == rooms.last?.id { Task { await load(reset: false) } }
+                        }
                 }
             }
             .padding(.horizontal, Shelf.gap)
@@ -64,6 +67,7 @@ struct LiveGrid: View {
             if ProcessInfo.processInfo.environment["AWE_LANDSCAPE"] == "1" { out.sort { !$0.isPortrait && $1.isPortrait } }
             #endif
             rooms = out
+            client.prefetchLive(Array(out.prefix(3)))
             error = nil
         } catch { if rooms.isEmpty { self.error = error.localizedDescription } }
     }

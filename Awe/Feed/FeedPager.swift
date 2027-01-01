@@ -62,6 +62,7 @@ final class FeedPagerController: UIViewController, UICollectionViewDelegate {
     private var dock: CGFloat = 0
     private var laidOut = CGSize.zero
     private var stepping = false
+    private var prefetchedLive: Set<String> = []
     /// 半屏面板开着：点画面就是关面板
     private var closesOnTap = false
     var onDoubleTap: ((Post, CGPoint) -> Void)?
@@ -195,7 +196,7 @@ final class FeedPagerController: UIViewController, UICollectionViewDelegate {
             guard let self, let id = self.model.pool.currentID else { return }
             self.cells.object(forKey: id as NSString)?.setPaused(on)
         }
-        model.onStep = { [weak self] by in self?.step(by) }
+        model.onStep = { [weak self] by in self?.step(by) ?? false }
         // 开了自动播放：一条放完翻下一条；没开就循环当前这条
         model.pool.onReachEnd = { [weak self] in self?.advanceOnEnd() ?? false }
         apply(reset: true)
@@ -203,6 +204,7 @@ final class FeedPagerController: UIViewController, UICollectionViewDelegate {
 
     private func apply(reset: Bool) {
         byID = Dictionary(model.posts.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+        prefetchedLive.removeAll()
         var snap = NSDiffableDataSourceSnapshot<Int, String>()
         snap.appendSections([0])
         snap.appendItems(model.posts.map(\.id))
@@ -291,7 +293,11 @@ final class FeedPagerController: UIViewController, UICollectionViewDelegate {
 
     // MARK: 滚动
 
-    func scrollViewDidScroll(_ s: UIScrollView) { if s.isTracking || s.isDecelerating || s.isDragging || stepping { sync() } }
+    func scrollViewDidScroll(_ s: UIScrollView) {
+        guard s.isTracking || s.isDecelerating || s.isDragging || stepping else { return }
+        prefetchAdjacentLive()
+        sync()
+    }
     func scrollViewDidEndScrollingAnimation(_ s: UIScrollView) { stepping = false; sync(); settle() }
     func scrollViewDidEndDecelerating(_ s: UIScrollView) { sync(); settle() }
     func scrollViewDidEndDragging(_ s: UIScrollView, willDecelerate: Bool) { if !willDecelerate { sync(); settle() } }
@@ -316,6 +322,16 @@ final class FeedPagerController: UIViewController, UICollectionViewDelegate {
         model.moved(to: i)
         attach(post.id)
         aimPiP()
+    }
+
+    /// 手指刚推离当前页就开始解析下一间直播，不等越过半页。
+    private func prefetchAdjacentLive() {
+        guard laidOut.height > 0 else { return }
+        let page = collection.contentOffset.y / laidOut.height
+        let target = page > CGFloat(model.index) ? model.index + 1 : model.index - 1
+        guard model.posts.indices.contains(target), let room = model.posts[target].live,
+              prefetchedLive.insert(room.id).inserted else { return }
+        AweClient.shared.prefetchLive([room])
     }
 
     private func settle() {

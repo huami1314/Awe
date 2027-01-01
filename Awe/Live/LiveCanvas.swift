@@ -33,6 +33,7 @@ struct LiveCanvas: UIViewRepresentable {
             super.init(frame: .zero)
             addSubview(surface)
             surface.addSubview(zoomer)
+            canvas.layer.backgroundColor = nil
             (canvas.layer as? AVSampleBufferDisplayLayer)?.videoGravity = .resizeAspectFill
             zoomer.layer.addSublayer(canvas.layer)
             pan.maximumNumberOfTouches = 1
@@ -58,6 +59,7 @@ struct LiveCanvas: UIViewRepresentable {
             zoomer.bounds = bounds
             zoomer.center = CGPoint(x: bounds.midX, y: bounds.midY)
             zoom.mediaFrame = canvas.media
+            guard canvas.layer.superlayer === zoomer.layer else { return }
             CATransaction.begin()
             CATransaction.setDisableActions(true)
             canvas.layer.frame = canvas.media

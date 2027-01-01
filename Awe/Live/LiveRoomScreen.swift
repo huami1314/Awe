@@ -74,6 +74,7 @@ struct LiveRoomScreen: View {
         .toolbarVisibility(.hidden, for: .navigationBar)
         .statusBarHidden()
         .task(id: current) {
+            prefetchNearby()
             if preview == nil { client.warmUpLiveEntry() }
             await more()
         }
@@ -96,6 +97,13 @@ struct LiveRoomScreen: View {
         guard let next = try? await client.liveRooms(reset: false) else { return }
         let have = Set(rooms.map(\.id))
         rooms += next.filter { !have.contains($0.id) }
+    }
+
+    /// 当前和后面两间提前解析游客线路，连续上下滑时不必每间都重新等网页签名。
+    private func prefetchNearby() {
+        guard let i = rooms.firstIndex(where: { $0.id == current }) else { return }
+        let end = min(rooms.endIndex, i + 3)
+        client.prefetchLive(Array(rooms[i..<end]))
     }
 }
 
@@ -223,7 +231,7 @@ private struct LivePage: View {
         ZStack(alignment: .topLeading) {
             ZStack {
                 Ambient(url: room.cover)
-                if player.size == nil {
+                if !player.hasVideoFrame {
                     RemoteImage(url: room.cover, pixels: 1280).opacity(0.5)
                         .frame(width: p.media.width, height: p.media.height).clipped().position(x: p.media.midX, y: p.media.midY)
                 }
@@ -292,7 +300,7 @@ private struct LivePage: View {
                 return
             }
             guard entryTask == nil else { return }
-            try? await Task.sleep(for: .milliseconds(120))
+            if !isSharedPlayer { try? await Task.sleep(for: .milliseconds(60)) }
             guard !Task.isCancelled, isCurrent else { return }
             // 没开后台播放时，退到后台就不在后台偷偷连流
             if phase == .background, !backgroundPlayback { return }
@@ -340,31 +348,10 @@ private struct LivePage: View {
             }
         }
         // 允许后台播放时，控制中心等短暂失活无需清空视频队列。
-        .onChange(of: phase) { old, new in
-            guard isCurrent, !visitingProfile else { return }
-            // 来电或其他 App 占用音频时，系统可能只发 began。回到直播间再尝试取得会话。
-            if new == .active, pause == .interruption { resumePlayback() }
-            if new != .active, !backgroundPlayback, !pip.active { cancelAudioRecovery() }
-            if mode == .pip {
-                if new == .active, pip.active { restore() }
-                return
-            }
-            switch new {
-            case .active where background == .disconnected:
-                if pause == nil { reconnect() }
-            case .active where backgroundPlayback:
-                resumeFromBackgroundIfNeeded()
-                presentBackgroundActivity()
-            case .active:
-                if pause == nil { player.setSuspended(false) }
-            case .background: backgroundWithoutPiP()
-            case .inactive where backgroundPlayback:
-                if old == .background { resumeFromBackgroundIfNeeded() }
-            default: player.setSuspended(true)
-            }
-        }
+        .onChange(of: phase) { old, new in phaseChanged(from: old, to: new) }
         .onChange(of: chat.hasEnded) { _, ended in
             if ended {
+                player.markEnded(room.id)
                 cancelAudioRecovery()
                 showsAudience = false
                 restore()
@@ -378,6 +365,30 @@ private struct LivePage: View {
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.willEnterForegroundNotification)) { _ in
             guard isCurrent, !visitingProfile, backgroundPlayback else { return }
             resumeFromBackgroundIfNeeded()
+        }
+    }
+
+    private func phaseChanged(from old: ScenePhase, to new: ScenePhase) {
+        guard isCurrent, !visitingProfile else { return }
+        // 来电或其他 App 占用音频时，系统可能只发 began。回到直播间再尝试取得会话。
+        if new == .active, pause == .interruption { resumePlayback() }
+        if new != .active, !backgroundPlayback, !pip.active { cancelAudioRecovery() }
+        if mode == .pip {
+            if new == .active, pip.active { restore() }
+            return
+        }
+        switch new {
+        case .active where background == .disconnected:
+            if pause == nil { reconnect() }
+        case .active where backgroundPlayback:
+            resumeFromBackgroundIfNeeded()
+            presentBackgroundActivity()
+        case .active:
+            if pause == nil { player.setSuspended(false) }
+        case .background: backgroundWithoutPiP()
+        case .inactive where backgroundPlayback:
+            if old == .background { resumeFromBackgroundIfNeeded() }
+        default: player.setSuspended(true)
         }
     }
 
