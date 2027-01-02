@@ -43,7 +43,7 @@ enum FallFeed {
                        author: .init(name: who.text(3) ?? "", avatar: who.message(7)?.texts(2).first, secUid: who.text(191), uid: who.text(1)),
                        stats: .init(digg: stats?.int(3) ?? 0, comment: stats?.int(2) ?? 0, collect: stats?.int(11) ?? 0, share: stats?.int(6) ?? 0),
                        music: sound?.text(3) ?? "", musicURL: sound?.message(10)?.texts(2).first, isCollect: nil, awemeType: 68,
-                       publishedAt: a.int(3).map(TimeInterval.init))
+                       publishedAt: a.int(3).map(TimeInterval.init), exactWorkID: (1...20).contains(id.utf8.count) && id.utf8.allSatisfy { (48...57).contains($0) })
     }
 }
 

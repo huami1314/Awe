@@ -95,6 +95,9 @@ final class DYLiveGuestRuntime {
         return room
     }
 
+    /// 回到前台时把没加载出来的游客签名页重开（首次启动联网权限弹窗期间会加载失败）
+    func reloadIfStalled() { bridge?.reloadIfStalled() }
+
     /// 进入直播页面前先让游客签名页在后台开始加载，点进房间时不用再等网页起来
     func warmUp() async {
         await prepare()

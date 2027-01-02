@@ -342,9 +342,9 @@ public final class PlayerPool {
 
     private func install(_ item: AVPlayerItem, in s: Slot) {
         if let o = s.endObserver { NotificationCenter.default.removeObserver(o) }
-        s.endObserver = NotificationCenter.default.addObserver(forName: AVPlayerItem.didPlayToEndTimeNotification, object: item, queue: .main) { [weak self, weak s] _ in
+        s.endObserver = NotificationCenter.default.addObserver(forName: AVPlayerItem.didPlayToEndTimeNotification, object: item, queue: .main) { [weak self, weak s, weak item] _ in
             MainActor.assumeIsolated {
-                guard let self, let s, s.postID == self.currentID, !s.leads else { return }
+                guard let self, let s, let item, s.player.currentItem === item, s.postID == self.currentID, !s.leads else { return }
                 self.finished(s)
             }
         }

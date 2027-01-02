@@ -110,6 +110,15 @@ public final class AweClient {
     /// 主页和搜索只有网页接口能用，第一次要现开一个隐藏网页。快要用到时先开好；只看视频不会开
     public func warmUp() { _ = bridge.web }
 
+    /// 回到前台时补一次：首次启动联网权限弹窗期间没加载出来的隐藏网页重新加载；
+    /// 卡在权限失败上的游客登记丢掉重来；登录资料没拿到就再拉一次
+    public func resumeAfterForeground() {
+        DYGuest.reset()
+        bridge.reloadIfStalled()
+        DYLiveGuestRuntime.shared.reloadIfStalled()
+        if session == .signedIn, me == nil { Task { await loadMe() } }
+    }
+
     public nonisolated static func log(_ s: @autoclosure () -> String) { DYLiveModel.log(s()) }
 
     /// 从进程启动到现在的毫秒数，写进调试日志
@@ -303,6 +312,24 @@ public final class AweClient {
         return try await page { try await bridge.userPosts(sec, cursor: cursor ?? "0") }
     }
 
+    public func episodes(of post: Post, cursor: String?) async throws -> Page<Post> {
+        guard let id = post.seriesID else { throw AweError.failed("未找到合集") }
+        let title = post.seriesTitle
+        let session = generation
+        let result = try await page {
+            var r = try await bridge.episodes(id, cursor: cursor ?? "0")
+            // Missing mix metadata is common in the list response; never relabel another known collection.
+            r.items = r.items.filter { $0.mixID == nil || $0.mixID == id }
+            for i in r.items.indices {
+                r.items[i].mixID = id
+                r.items[i].mixName = title
+            }
+            return r
+        }
+        guard session == generation else { throw CancellationError() }
+        return result
+    }
+
     public func library(_ kind: Library, _ cursor: String?) async throws -> Page<Post> {
         try await page { try await bridge.myList(kind.kind, cursor: cursor ?? "0") }
     }
@@ -334,13 +361,32 @@ public final class AweClient {
 
     public func suggestions(_ text: String) async -> [String] { await bridge.suggest(text).map(\.word) }
 
+    /// 网页综合搜索：同一次请求返回作品、相关用户及相关搜索词。
+    public func searchGeneral(_ text: String, _ cursor: String?) async throws -> GeneralSearchPage {
+        try requireLogin()
+        let session = generation
+        return try await wrap {
+            let r = try await self.bridge.searchGeneral(text, offset: cursor ?? "0")
+            guard session == generation else { throw CancellationError() }
+            return GeneralSearchPage(posts: Page(r.items.map { Post($0, sessionGeneration: session) }, r.cursor, r.hasMore),
+                                     users: r.users.map { Author($0.author) }, guide: r.guide)
+        }
+    }
+
     public func searchPosts(_ text: String, _ cursor: String?) async throws -> Page<Post> {
-        try await page { try await bridge.search(text, offset: cursor ?? "0") }
+        try requireLogin()
+        let session = generation
+        let result = try await page { try await bridge.search(text, offset: cursor ?? "0") }
+        guard session == generation else { throw CancellationError() }
+        return result
     }
 
     public func searchUsers(_ text: String, _ cursor: String?) async throws -> Page<Author> {
-        try await wrap {
+        try requireLogin()
+        let session = generation
+        return try await wrap {
             let r = try await self.bridge.searchUsers(text, offset: cursor ?? "0")
+            guard session == generation else { throw CancellationError() }
             return Page(r.items.map { Author($0.author) }, r.cursor, r.hasMore)
         }
     }

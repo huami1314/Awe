@@ -26,6 +26,9 @@ struct GlassBar: View {
     /// 点赞键上冒爱心，给的是「watch」里的位置
     var burst: (CGPoint) -> Void = { _ in }
     let open: () -> Void
+    @AppStorage(PlaybackSettings.glassBarHeightKey) private var glassBarHeight = PlaybackSettings.glassBarDefaultHeight
+    /// 清屏/紧凑态比普通态矮一截，和原来 44/54 的关系一致
+    private var barHeight: CGFloat { isCompact || clean != nil ? max(CGFloat(glassBarHeight) - 10, 36) : CGFloat(glassBarHeight) }
     @Environment(AweClient.self) private var client
     @Environment(Router.self) private var router
     @State private var from: Double = 0
@@ -67,6 +70,22 @@ struct GlassBar: View {
                     }
                     .lineLimit(1)
                     .frame(maxWidth: .infinity, alignment: .leading)
+                    if canScrub, post.seriesID != nil {
+                        Button { model.selectingSeries = post } label: {
+                            Group {
+                                if width >= 370 && model.pool.rate == 1 {
+                                    Text("合集").font(.caption2.bold())
+                                } else {
+                                    Image(systemName: "rectangle.stack.fill").font(.caption)
+                                }
+                            }
+                            .padding(.horizontal, 7).frame(height: 24)
+                            .background(.white.opacity(0.16), in: .capsule)
+                            .frame(minWidth: 40, minHeight: 44).contentShape(.rect)
+                        }
+                        .buttonStyle(.plain).padding(.horizontal, -5)
+                        .accessibilityLabel("查看合集，" + post.seriesTitle)
+                    }
                     if canScrub { PlayedTime(clock: model.pool.clock).padding(.trailing, -6) }
                     if canFlip { PageCount(clock: model.pool.clock).padding(.trailing, -6) }
                     // 锁定的倍速要能点回正常，和能不能拖进度无关（短视频 canScrub=false 时也得有，否则锁了就回不去）
@@ -74,7 +93,7 @@ struct GlassBar: View {
                         Button { model.pool.rate = 1 } label: {
                             Text(model.pool.rate.speed).font(.footnote.weight(.semibold)).monospacedDigit()
                                 .padding(.horizontal, 9).frame(height: 26).background(.white.opacity(0.18), in: .capsule)
-                                .frame(height: 48).contentShape(.rect)
+                                .frame(height: max(barHeight - 6, 36)).contentShape(.rect)
                         }
                         .buttonStyle(.plain).padding(.trailing, -8)
                         .transition(.scale.combined(with: .opacity))
@@ -87,7 +106,7 @@ struct GlassBar: View {
                                 .foregroundStyle(r.isLiked ? Color.brand : .white)
                                 .contentTransition(.symbolEffect(.replace))
                                 .symbolEffect(.bounce, options: .speed(1.6), value: r.pokes)
-                                .frame(width: 48, height: 48)
+                                .frame(width: 48, height: max(barHeight - 6, 36))
                                 .contentShape(.circle)
                         }
                         .buttonStyle(.plain)
@@ -103,7 +122,7 @@ struct GlassBar: View {
         }
         .foregroundStyle(.white)
         .padding(.leading, clean == nil ? 9 : 0).padding(.trailing, clean == nil ? 4 : 0)
-        .frame(height: isCompact || clean != nil ? 44 : 54)
+        .frame(height: barHeight)
         .background { if canScrub, clean?.isZoomed != true { BarFill(clock: model.pool.clock, scrub: scrub) } }
         .clipShape(.capsule)
         .contentShape(.capsule)
@@ -127,17 +146,17 @@ struct GlassBar: View {
             Button(action: clean.restore) { Text("还原").font(.subheadline.weight(.semibold)).frame(maxWidth: .infinity, maxHeight: .infinity).contentShape(.rect) }.buttonStyle(.plain)
         } else {
             HStack(spacing: 0) {
-                Button("退出清屏", systemImage: "xmark", action: clean.exit).buttonStyle(CleanKey())
+                Button("退出清屏", systemImage: "xmark", action: clean.exit).buttonStyle(CleanKey(height: barHeight))
                 if canFlip { PageCount(clock: pool.clock).frame(maxWidth: .infinity).padding(.trailing, 14) }
                 if canScrub {
                     PlayedTime(clock: pool.clock).frame(maxWidth: .infinity)
-                    Button(pool.clock.isPaused ? "播放" : "暂停", systemImage: pool.clock.isPaused ? "play.fill" : "pause.fill") { pool.togglePause() }.buttonStyle(CleanKey())
+                    Button(pool.clock.isPaused ? "播放" : "暂停", systemImage: pool.clock.isPaused ? "play.fill" : "pause.fill") { pool.togglePause() }.buttonStyle(CleanKey(height: barHeight))
                     Menu {
                         Picker("倍速", selection: Binding(get: { pool.rate }, set: { pool.rate = $0 })) {
                             ForEach(Set([0.5, 0.75, 1, 1.25, 1.5, 2, 3, pool.rate] as [Float]).sorted(), id: \.self) { Text($0 == 1 ? "正常" : $0.speed).tag($0) }
                         }
                     } label: {
-                        Text(pool.rate.speed).font(.footnote.weight(.semibold)).monospacedDigit().frame(width: 46, height: 44).contentShape(.rect)
+                        Text(pool.rate.speed).font(.footnote.weight(.semibold)).monospacedDigit().frame(width: 46, height: barHeight).contentShape(.rect)
                     }
                     .buttonStyle(.plain).padding(.trailing, 4).accessibilityLabel("倍速")
                 }
@@ -177,9 +196,10 @@ struct GlassBar: View {
 
 /// 清屏那条里的一颗
 private struct CleanKey: ButtonStyle {
+    var height: CGFloat = 44
     func makeBody(configuration: Configuration) -> some View {
         configuration.label.labelStyle(.iconOnly).font(.system(size: 15, weight: .semibold)).contentTransition(.symbolEffect(.replace))
-            .opacity(configuration.isPressed ? 0.5 : 1).frame(width: 44, height: 44).contentShape(.rect)
+            .opacity(configuration.isPressed ? 0.5 : 1).frame(width: 44, height: height).contentShape(.rect)
     }
 }
 

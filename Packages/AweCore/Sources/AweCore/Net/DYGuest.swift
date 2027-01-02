@@ -7,6 +7,8 @@ import WebKit
 @MainActor
 enum DYGuest {
     private static var task: Task<Void, Never>?
+    /// 每次 reset 加一，旧的登记任务完成后不能清掉之后新建的任务
+    private static var generation = 0
     private static let session: URLSession = {
         let c = URLSessionConfiguration.ephemeral
         c.httpCookieStorage = nil
@@ -15,15 +17,20 @@ enum DYGuest {
         return URLSession(configuration: c)
     }()
 
-    static func reset() { task = nil }
+    static func reset() {
+        generation += 1
+        task?.cancel()
+        task = nil
+    }
 
     static func ensure() async {
         if let task { return await task.value }
+        let gen = generation
         let t = Task { await register() }
         task = t
         await t.value
-        // 没拿到就允许下次再试
-        if (await DYNativeCookies.load().map["ttwid"] ?? "").isEmpty { task = nil }
+        // 没拿到就允许下次再试；只清自己这一轮，别把后来新开的清掉
+        if gen == generation, (await DYNativeCookies.load().map["ttwid"] ?? "").isEmpty { task = nil }
     }
 
     private static func register() async {

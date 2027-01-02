@@ -51,7 +51,11 @@ struct FeedPager: UIViewControllerRepresentable {
         vc.setSafe(safe, systemRight: systemRight, obstruction: obstruction, dock: dock, closesOnTap: closesOnTap)
     }
 
-    static func dismantleUIViewController(_ vc: FeedPagerController, coordinator: ()) { vc.model.isShown = false; vc.model.pool.stop() }
+    static func dismantleUIViewController(_ vc: FeedPagerController, coordinator: ()) {
+        vc.cancelSeriesAdvance()
+        vc.model.isShown = false
+        vc.model.pool.stop()
+    }
 }
 
 final class FeedPagerController: UIViewController, UICollectionViewDelegate {
@@ -67,6 +71,22 @@ final class FeedPagerController: UIViewController, UICollectionViewDelegate {
     private var dock: CGFloat = 0
     private var laidOut = CGSize.zero
     private var stepping = false
+    private var pendingAdvance: Task<Void, Never>?
+    private var advanceToken: UUID?
+    private var advancingFrom: String?
+    private var applyingSnapshot = false
+    private var snapshotSerial = 0
+
+    func cancelSeriesAdvance() {
+        // A claimed end is already at the last frame. Manual interruption must not leave a
+        // stale playing HUD or an old continuation that advances a newly focused item.
+        if pendingAdvance != nil, model.isSeries, model.pool.currentID == model.current?.id,
+           !model.pool.clock.isPaused { model.pool.pause() }
+        pendingAdvance?.cancel()
+        pendingAdvance = nil
+        advanceToken = nil
+        advancingFrom = nil
+    }
     /// 半屏面板开着：点画面就是关面板
     private var closesOnTap = false
     var onDoubleTap: ((Post, CGPoint) -> Void)?
@@ -118,6 +138,7 @@ final class FeedPagerController: UIViewController, UICollectionViewDelegate {
     func follow(isFront front: Bool, scene now: ScenePhase) {
         guard front != isFront || now != scene else { return }
         let was = scene
+        if !front { cancelSeriesAdvance() }
         isFront = front
         scene = now
         if now == .active { waiting?.cancel(); gaveUp = false; if pip.isOpen { model.pool.matchPlayer(); pip.comeBack() } }
@@ -158,6 +179,7 @@ final class FeedPagerController: UIViewController, UICollectionViewDelegate {
         pip.onClose = { [weak self] in
             guard let self, self.scene != .active else { return }
             self.gaveUp = true
+            self.cancelSeriesAdvance()
             self.refresh()
         }
         model.onUnzoom = { [weak self] in self?.eachCell { $0.unzoom() } }
@@ -217,8 +239,12 @@ final class FeedPagerController: UIViewController, UICollectionViewDelegate {
         var snap = NSDiffableDataSourceSnapshot<Int, String>()
         snap.appendSections([0])
         snap.appendItems(model.posts.map(\.id))
+        snapshotSerial += 1
+        let serial = snapshotSerial
+        applyingSnapshot = true
         source.apply(snap, animatingDifferences: !reset && view.window != nil) { [weak self] in
             guard let self else { return }
+            if self.snapshotSerial == serial { self.applyingSnapshot = false }
             if reset { self.jump(to: self.model.index) }
             self.sync()
             self.settle()
@@ -251,6 +277,11 @@ final class FeedPagerController: UIViewController, UICollectionViewDelegate {
     private func step(_ by: Int) -> Bool {
         let i = model.index + by
         guard laidOut.height > 0, model.posts.indices.contains(i), !collection.isDragging, !collection.isDecelerating else { return false }
+        if model.isSeries {
+            guard !applyingSnapshot, source.indexPath(for: model.posts[i].id) != nil else { return false }
+            collection.layoutIfNeeded()
+            advancingFrom = model.current?.id
+        }
         stepping = true
         collection.setContentOffset(CGPoint(x: 0, y: CGFloat(i) * laidOut.height), animated: true)
         return true
@@ -258,12 +289,76 @@ final class FeedPagerController: UIViewController, UICollectionViewDelegate {
 
     /// 当前这条放完了。开了自动播放、正看着、不在清屏/小窗里，就翻下一条；否则返回 false 让它循环
     private func advanceOnEnd() -> Bool {
+        if model.isSeries {
+            // Claim the same completion event only once, including duplicate callbacks while scrolling.
+            if pendingAdvance != nil || (stepping && advancingFrom == model.current?.id) { return true }
+            guard model.selectingSeries == nil else { return false }
+            guard isActive, isFront, pip.isOpen || (scene == .active && scrolls && !isZooming && !collection.isDragging && !collection.isDecelerating) else { return false }
+            if pip.isOpen {
+                if let next = nextPiPEpisode() { model.advancePiP(to: next); return true }
+            } else if model.posts.indices.contains(model.index + 1), step(1) {
+                return true
+            }
+            return waitForSeriesEpisode()
+        }
         // 小窗里默认续播：划不了，只能自动往下
         if pip.isOpen { return advanceInPiP() }
         guard AutoPlay.on, isActive, isFront, scene == .active, !isClean || isImmersive else { return false }
         let next = model.index + 1
         guard model.posts.indices.contains(next) else { if model.hasMore { Task { await model.loadMore() } }; return false }
         return step(1)
+    }
+
+    private func nextPiPEpisode() -> Int? {
+        model.posts.indices.first { $0 > model.index && !model.posts[$0].isGallery && model.posts[$0].live == nil }
+    }
+
+    /// Claim the end immediately instead of letting PlayerPool rewind while a prefetched or new page arrives.
+    private func waitForSeriesEpisode() -> Bool {
+        guard let id = model.current?.id else { return false }
+        let feed = model, index = model.index, epoch = model.epoch
+        let generation = AweClient.shared.generation
+        let endTime = feed.pool.clock.time
+        let token = UUID()
+        advanceToken = token
+        pendingAdvance = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                if self.advanceToken == token {
+                    self.pendingAdvance = nil
+                    self.advanceToken = nil
+                }
+            }
+            @MainActor func current() -> Bool {
+                !Task.isCancelled && self.advanceToken == token && feed.epoch == epoch
+                    && feed.index == index && feed.current?.id == id && feed.pool.currentID == id
+                    && !feed.pool.clock.isPaused && feed.pool.clock.time + 1 >= endTime && feed.selectingSeries == nil
+                    && AweClient.shared.generation == generation && self.isFront && self.isActive
+            }
+            // At most four pagination attempts per completion; a duplicate-only page is not the end.
+            for _ in 0..<4 {
+                guard current() else { return }
+                let next = self.pip.isOpen ? self.nextPiPEpisode() : (feed.posts.indices.contains(index + 1) ? index + 1 : nil)
+                if next != nil || !feed.hasMore { break }
+                await feed.loadMore()
+            }
+            guard current() else { return }
+            if self.pip.isOpen {
+                if let next = self.nextPiPEpisode() { feed.advancePiP(to: next) }
+                else { feed.pool.pause() }
+                return
+            }
+            // The diffable snapshot can still be applying when the shared fetch finishes.
+            for _ in 0..<40 {
+                guard current(), self.scene == .active, !self.collection.isDragging, !self.collection.isDecelerating else { return }
+                guard feed.posts.indices.contains(index + 1) else { break }
+                if self.step(1) { return }
+                try? await Task.sleep(for: .milliseconds(25))
+            }
+            guard current(), self.scene == .active, !self.collection.isDragging, !self.collection.isDecelerating else { return }
+            feed.pool.pause()
+        }
+        return true
     }
 
     /// 小窗里当前这条放完：找下一条能播的视频（跳过图集、直播），在同一个播放器里换上
@@ -302,8 +397,14 @@ final class FeedPagerController: UIViewController, UICollectionViewDelegate {
 
     // MARK: 滚动
 
+    func scrollViewWillBeginDragging(_ s: UIScrollView) {
+        if model.isSeries {
+            stepping = false
+            cancelSeriesAdvance()
+        }
+    }
     func scrollViewDidScroll(_ s: UIScrollView) { if s.isTracking || s.isDecelerating || s.isDragging || stepping { sync() } }
-    func scrollViewDidEndScrollingAnimation(_ s: UIScrollView) { stepping = false; sync(); settle() }
+    func scrollViewDidEndScrollingAnimation(_ s: UIScrollView) { stepping = false; advancingFrom = nil; sync(); settle() }
     func scrollViewDidEndDecelerating(_ s: UIScrollView) { sync(); settle() }
     func scrollViewDidEndDragging(_ s: UIScrollView, willDecelerate: Bool) { if !willDecelerate { sync(); settle() } }
 

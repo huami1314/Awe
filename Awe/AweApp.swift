@@ -51,13 +51,13 @@ enum Route: Hashable {
     case feed
     /// 全屏看一条流。命名空间是它从哪面墙上放大出来的
     case watch(FeedModel, Namespace.ID)
+    case series(FeedModel)
     /// 直播间、转场来源和本次进房借用的预览
     case live(LiveRoom, profile: Namespace.ID? = nil, preview: LivePreviewHandoff? = nil)
     case post(String)
     case listen(Listener)
     case author(Author)
     case chat(Conversation)
-    case update(Updater.Release)
     case search, me, messages, notices, strangers, settings
 }
 
@@ -121,7 +121,7 @@ final class Router {
     func open(_ r: Route) { if path.last != r { path.append(r) } }
     /// 看视频和直播时，盖上来的东西也用深色
     var isImmersive: Bool {
-        switch path.last { case .feed, .watch, .live, .post, .listen: true; default: false }
+        switch path.last { case .feed, .watch, .series, .live, .post, .listen: true; default: false }
     }
     /// 把一条流当歌单听。没给名字的是首页那几条流
     func listen(_ model: FeedModel) { listen(.list(model, model.name)) }
@@ -133,6 +133,20 @@ final class Router {
         open(.listen(l))
     }
     func back() { if !path.isEmpty { path.removeLast() } }
+
+    /// 回到前台时补拉还没拉下来的流：首次启动还没授权联网时可能失败，也可能卡在超时里；
+    /// 失败的重拉，还在转圈的重新开始，都不用用户手动点重试
+    func recoverFailedFeeds() async {
+        for s in Stream.allCases {
+            if s == .nearby, Locator.shared.city == nil { continue }
+            let m = model(s)
+            if case .failed = m.phase {
+                await m.reload()
+            } else if case .loading = m.phase, m.posts.isEmpty {
+                await m.restartIfEmpty()
+            }
+        }
+    }
 
     func say(_ text: String) {
         notice = text
@@ -153,6 +167,7 @@ final class Router {
 struct RootView: View {
     @Environment(AweClient.self) private var client
     @Environment(Router.self) private var router
+    @Environment(\.scenePhase) private var scenePhase
     @Namespace private var wall
     @AppStorage(Appearance.key) private var appearance = 0
 
@@ -185,6 +200,15 @@ struct RootView: View {
             if router.stream == .live { Task { await router.live.loadIfNeeded() } }
             Task { await router.recommended.renew() }
         }
+        .onChange(of: scenePhase) { _, phase in
+            guard phase == .active else { return }
+            // 首次启动的联网权限弹窗关掉后会回到 active：把卡住的隐藏网页重开、失败的流补拉
+            client.resumeAfterForeground()
+            Task {
+                await router.recoverFailedFeeds()
+                await router.countNotices()
+            }
+        }
         .onAppear { AweClient.logLaunch("root") }
         .task {
             // 先让视频出来
@@ -207,6 +231,8 @@ struct RootView: View {
             let model = router.model(router.stream)
             WatchScreen(model: model, isFront: router.path.last == route, isMain: true)
                 .navigationTransition(.zoom(sourceID: router.fromPill ? "pill" : model.current?.id ?? "", in: wall))
+        case .series(let model):
+            WatchScreen(model: model, isFront: router.path.last == route).id(ObjectIdentifier(model))
         case .watch(let model, let from):
             WatchScreen(model: model, isFront: router.path.last == route)
                 .navigationTransition(.zoom(sourceID: model.current?.id ?? "", in: from))
@@ -226,7 +252,6 @@ struct RootView: View {
         case .notices: NoticesScreen().page()
         case .strangers: StrangersScreen().page()
         case .chat(let c): ChatScreen(c).page()
-        case .update(let r): UpdateScreen(release: r).page()
         case .settings: SettingsScreen().page(.grouped)
         }
     }

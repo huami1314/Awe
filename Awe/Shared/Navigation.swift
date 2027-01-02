@@ -27,28 +27,41 @@ final class Paged<Item: Identifiable & Sendable> {
     @ObservationIgnored private var generation = 0
     private(set) var hasMore = true
     @ObservationIgnored let fetch: (String?) async throws -> Page<Item>
+    // 合集或搜索结果可能整页都被过滤掉，只要游标前进就能继续。
+    @ObservationIgnored private let allowsEmptyPages: Bool
 
     /// items：手上已经有的，先放上，往下划再接着拉
-    init(_ items: [Item] = [], fetch: @escaping (String?) async throws -> Page<Item>) {
+    init(_ items: [Item] = [], allowsEmptyPages: Bool = false, fetch: @escaping (String?) async throws -> Page<Item>) {
         self.fetch = fetch
+        self.allowsEmptyPages = allowsEmptyPages
         self.items = items
         hasLoaded = !items.isEmpty
         cursor = items.isEmpty ? nil : "more"
+    }
+
+    @ObservationIgnored private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    private func finishLoading() {
+        isLoading = false
+        let pending = waiters
+        waiters.removeAll()
+        for waiter in pending { waiter.resume() }
     }
 
     func loadMore() async {
         guard !isLoading, hasMore else { return }
         let request = generation
         isLoading = true
-        defer { if request == generation { isLoading = false } }
+        defer { if request == generation { finishLoading() } }
         do {
             let p = try await fetch(cursor)
             guard request == generation else { return }
             // 同一批里也可能有重复的
             var seen = Set(items.map(\.id))
             items += p.items.filter { seen.insert($0.id).inserted }
+            let previousCursor = cursor
             cursor = p.next
-            hasMore = p.next != nil && !(p.items.isEmpty && hasLoaded)
+            hasMore = p.next != nil && (allowsEmptyPages ? p.next != previousCursor : !(p.items.isEmpty && hasLoaded))
             error = nil
             hasLoaded = true
         } catch is CancellationError {
@@ -64,7 +77,7 @@ final class Paged<Item: Identifiable & Sendable> {
         guard !isLoading else { return }
         let request = generation
         isLoading = true
-        defer { if request == generation { isLoading = false } }
+        defer { if request == generation { finishLoading() } }
         guard let p = try? await fetch(nil), request == generation, !p.items.isEmpty else { return }
         var seen = Set<Item.ID>()
         let fresh = p.items.filter { seen.insert($0.id).inserted }
@@ -77,7 +90,7 @@ final class Paged<Item: Identifiable & Sendable> {
 
     func reload() async {
         generation += 1
-        isLoading = false
+        finishLoading()
         items = []
         cursor = nil
         hasMore = true
@@ -92,7 +105,29 @@ final class Paged<Item: Identifiable & Sendable> {
 extension Paged where Item == Post {
     /// 从第几条起当成一条流来看、来听，拉到底了接着拉
     func feed(from i: Int, name: String) -> FeedModel {
+        let request = generation
+        var delivered = items.count
         let m = FeedModel(posts: items, start: i, hasMore: hasMore) { _ in
+            if self.allowsEmptyPages {
+                // 列表可能已经预取了下一页。只交付新作品，跳过纯用户、关联词和重复页。
+                guard request == self.generation else { throw CancellationError() }
+                for _ in 0..<4 {
+                    try Task.checkCancellation()
+                    if self.items.count > delivered || !self.hasMore { break }
+                    if self.isLoading {
+                        await withCheckedContinuation { self.waiters.append($0) }
+                    } else {
+                        await self.loadMore()
+                    }
+                    guard request == self.generation else { throw CancellationError() }
+                    if let error = self.error { throw error }
+                }
+                // 限制一次预取的请求数，暂时没找到作品不代表已经到底。
+                guard self.items.count > delivered || !self.hasMore else { throw AweError.failed("暂时没有更多作品") }
+                let fresh = Array(self.items.dropFirst(delivered))
+                delivered = self.items.count
+                return (fresh, self.hasMore ? "more" : nil)
+            }
             let before = Set(self.items.map(\.id))
             await self.loadMore()
             return (self.items.filter { !before.contains($0.id) }, self.hasMore ? "more" : nil)

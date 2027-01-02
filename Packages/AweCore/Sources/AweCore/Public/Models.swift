@@ -39,6 +39,11 @@ public struct Post: Identifiable, Hashable, Sendable {
     let raw: DYAweme
     /// 互动标记所属的会话。磁盘缓存没有可靠的账号信息。
     public let sessionGeneration: Int?
+    public var seriesID: String? {
+        guard let id = raw.mixID, !id.isEmpty, id != "0" else { return nil }
+        return id
+    }
+    public var seriesTitle: String { raw.mixName?.isEmpty == false ? raw.mixName ?? "合集" : "合集" }
 
     init(_ raw: DYAweme, sessionGeneration: Int? = nil) {
         self.raw = raw
@@ -84,6 +89,9 @@ public struct Post: Identifiable, Hashable, Sendable {
     public var comments: Int { raw.stats.comment }
     public var collects: Int { raw.stats.collect }
     public var shares: Int { raw.stats.share }
+    /// A long numeric identifier is safe only when decoded without JS rounding.
+    public var hasExactWorkID: Bool { raw.exactWorkID == true && live == nil }
+    public var playCount: Int? { hasExactWorkID ? raw.stats.play.flatMap { $0 > 0 ? $0 : nil } : nil }
     public var isLiked: Bool { (raw.userDigged ?? 0) > 0 }
     public var isCollected: Bool { (raw.isCollect ?? 0) > 0 }
     /// 作者主页置顶的作品
@@ -232,6 +240,13 @@ public struct Page<Item: Sendable>: Sendable {
         self.items = items
         next = more ? cursor : nil
     }
+}
+
+/// 综合搜索的混合结果，作品有自己的分页游标。
+public struct GeneralSearchPage: Sendable {
+    public let posts: Page<Post>
+    public let users: [Author]
+    public let guide: [String]
 }
 
 /// 互动通知：赞、评论、@、新粉丝、系统

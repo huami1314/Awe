@@ -10,7 +10,6 @@ struct GuestIdentityScreen: View {
     @State private var obtaining = false
     @State private var started = false
     @State private var note: String?
-    @Environment(\.dismiss) private var dismiss
 
     var body: some View {
         ZStack {
@@ -18,13 +17,6 @@ struct GuestIdentityScreen: View {
         }
         .navigationTitle("游客身份")
         .navigationBarTitleDisplayMode(.inline)
-        .toolbar {
-            if !obtaining, guest.isConfigured {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button("完成") { dismiss() }
-                }
-            }
-        }
         .onDisappear { web.stop() }
     }
 

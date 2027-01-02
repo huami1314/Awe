@@ -1,0 +1,34 @@
+// SPDX-License-Identifier: GPL-3.0-only
+const {readFileSync} = require('node:fs');
+const assert = require('node:assert/strict');
+const path = require('node:path');
+const source = readFileSync(path.join(__dirname, '../Packages/AweCore/Sources/AweCore/Bridge/DouyinBridge.swift'), 'utf8');
+const body = source.slice(source.indexOf('    const parse = t => {'), source.indexOf('    // 抖音安全 SDK'));
+const {parse, exactWorkID, localPlayCount} = new Function(body + '\nreturn {parse, exactWorkID, localPlayCount};')();
+const id = '7725462847387471147';
+const work = parse('{"aweme_id":'+id+',"statistics":{"aweme_id":'+id+',"play_count":"123"}}');
+assert.equal(work.aweme_id, id);
+assert.equal(work.statistics.aweme_id, id);
+assert.equal(localPlayCount(work),123);
+assert.equal(localPlayCount(parse('{"aweme_id":'+id+',"statistics":{"item_id":7725462847387471148,"play_count":123}}')),null);
+assert.equal(localPlayCount({aweme_id:id,statistics:{play_count:true}}),null);
+assert.equal(localPlayCount({aweme_id:id,statistics:{play_count:-1}}),null);
+assert.equal(localPlayCount({aweme_id:id,statistics:{play_count:0}}),0);
+assert.equal(exactWorkID(Number(id)),null);
+assert.equal(exactWorkID(id),id);
+const text = '"aweme_id":'+id;
+assert.equal(parse(JSON.stringify({desc:text})).desc,text);
+assert.equal(parse('{"item_id":'+id+',"other":22}').item_id,id);
+assert.equal(parse('{"aweme_id":123}').aweme_id,123);
+assert.equal(parse('{"invalid":'),null);
+// A quoted JSON payload is opaque, even when it contains thousands of escaped keys.
+const nested = '[' + Array(4000).fill('{"aweme_id":'+id+',"item_id":'+id+'}').join(',') + ']';
+const sample = '{"extra":'+JSON.stringify(nested)+',"aweme_id" : '+id+',"other":'+id+',"child":{"item_id":'+id+'}}';
+const parsed = parse(sample);
+assert.equal(parsed.extra, nested);
+assert.equal(parsed.aweme_id, id);
+assert.equal(parsed.child.item_id, id);
+assert.equal(typeof parsed.other, 'number');
+assert.equal(parse('{"aweme\\u005fid":'+id+'}').aweme_id, id);
+assert.equal(parse('{"item_id":'+id+'e1}').item_id, Number(id+'e1'));
+console.log('TikHub bridge checks passed');

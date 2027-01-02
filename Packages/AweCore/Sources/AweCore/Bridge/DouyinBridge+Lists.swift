@@ -141,6 +141,9 @@ extension DouyinBridge {
             let message = p.msg.flatMap { $0.isEmpty ? nil : $0 } ?? "搜索暂不可用（\(code)）"
             throw DYError.bad(message)
         }
+        if js == Self.episodeJS, let code = p.code, code != 0 {
+            throw DYError.bad(p.msg.flatMap { $0.isEmpty ? nil : $0 } ?? "暂时无法读取合集")
+        }
         return (p.items, p.cursor, p.hasMore)
     }
 
@@ -690,6 +693,24 @@ extension DouyinBridge {
     const r = await req('GET', '/aweme/v1/web/user/profile/other/?' + q({ sec_user_id: sec, publish_video_strategy_type: '2', personal_center_strategy: '1' }));
     const d = parse(r.t) || {};
     return JSON.stringify({ status: r.s, user: umap(d.user), msg: d.status_msg || null });
+    """#
+
+    func episodes(_ id: String, cursor: String) async throws -> (items: [DYAweme], cursor: String, hasMore: Bool) {
+        try await list(Self.episodeJS, ["mixKey": id, "cursor": cursor])
+    }
+
+    private static let episodeJS = listTail + #"""
+    const r = await req('GET', '/aweme/v1/web/mix/aweme/?' + q({ mix_id: mixKey, cursor, count: 15 }));
+    const d = parse(r.t);
+    if (!d || !Array.isArray(d.aweme_list)) {
+      return pack(r, {status_code: d?.status_code || -1, status_msg: d?.status_msg || '暂时无法读取合集'}, [], cursor, false);
+    }
+    // Keep the server's episode order. The offset counts every row, including filtered rows.
+    const episodes = d.aweme_list;
+    const offset = Number(cursor);
+    const nextOffset = offset + episodes.length;
+    const more = Number(d.has_more) === 1 && Number.isSafeInteger(nextOffset) && nextOffset > offset;
+    return pack(r, d, episodes, nextOffset, more);
     """#
 
     static let postJS = listTail + #"""

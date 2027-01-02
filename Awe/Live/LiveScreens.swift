@@ -7,6 +7,7 @@ struct LiveGrid: View {
     var isFront = true
     @Environment(AweClient.self) private var client
     @Environment(Router.self) private var router
+    @Environment(\.scenePhase) private var scenePhase
     @State private var rooms: [LiveRoom] = []
     @State private var error: String?
     @State private var isLoading = false
@@ -36,6 +37,11 @@ struct LiveGrid: View {
             guard isFront else { return }
             client.warmUpLiveEntry()
             if rooms.isEmpty { await load(reset: true) }
+        }
+        // 首次启动联网权限授权后，把之前失败的列表自动补拉
+        .onChange(of: scenePhase) { _, phase in
+            guard phase == .active, rooms.isEmpty, error != nil else { return }
+            Task { await load(reset: true) }
         }
     }
 

@@ -66,11 +66,12 @@ private struct DYSearchLivePage: Decodable { let status: Int; let code: Int?; le
 
 /// 搜索请求节流：抖音对同一账号短时间内连发搜索会回 verify_check（要求验证、结果为空），
 /// 实测几秒后自己恢复。这里把搜索请求排队、两次之间至少隔 1.2 秒，同一请求并发时只发一次；
-/// 碰到 verify_check 按 3 秒、6 秒各等一次再试，不做任何验证绕过。
+/// 碰到 verify_check 直接结束，提示重试，不绕过验证。
 @MainActor
 enum DYSearchGate {
     private static var nextSlot = Date.distantPast
-    private static var inflight: [String: Task<Data, Error>] = [:]
+    private struct RequestKey: Hashable { let session: String; let query: String }
+    private static var inflight: [RequestKey: Task<Data, Error>] = [:]
     static let spacing: TimeInterval = 1.2
 
     static func isThrottled(_ d: Data) -> Bool {
@@ -83,29 +84,29 @@ enum DYSearchGate {
     static let loginRequiredMessage = "抖音未登录：搜索需要先登录，请在「我的」中登录后重试"
 
     static func fetch(key: String, _ op: @escaping @MainActor () async throws -> Data) async throws -> Data {
-        if let t = inflight[key] { return try await t.value }
-        if !(await DYLoginState.hasSession()) {
+        guard let session = await DYLoginState.sessionValue() else {
             DYLiveModel.log("DDSEARCH skip no-sessionid key=\(key.prefix(24))")
             throw DYError.bad(loginRequiredMessage)
         }
+        // 只合并同一登录会话的请求，不记录 session 值。
+        let request = RequestKey(session: session, query: key)
+        if let t = inflight[request] { return try await t.value }
         let t = Task { @MainActor () throws -> Data in
-            var last = Data()
-            for (attempt, backoff) in [0.0].enumerated() {
-                let slot = max(Date(), nextSlot).addingTimeInterval(backoff)
-                nextSlot = slot.addingTimeInterval(spacing)
-                let wait = slot.timeIntervalSinceNow
-                if wait > 0 { try? await Task.sleep(for: .seconds(wait)) }
-                last = try await op()
-                if !isThrottled(last) {
-                    if attempt > 0 { DYLiveModel.log("DDSEARCH throttle-recovered attempt=\(attempt)") }
-                    return last
-                }
-                DYLiveModel.log("DDSEARCH throttled attempt=\(attempt) key=\(key.prefix(24))")
+            let slot = max(Date(), nextSlot)
+            nextSlot = slot.addingTimeInterval(spacing)
+            let wait = slot.timeIntervalSinceNow
+            if wait > 0 { try await Task.sleep(for: .seconds(wait)) }
+            guard await DYLoginState.sessionValue() == session else { throw CancellationError() }
+            let result = try await op()
+            guard await DYLoginState.sessionValue() == session else { throw CancellationError() }
+            guard !isThrottled(result) else {
+                DYLiveModel.log("DDSEARCH throttled key=\(key.prefix(24))")
+                throw DYError.bad("搜索失败，请稍后再试")
             }
-            throw DYError.bad("搜索失败，请稍后再试")
+            return result
         }
-        inflight[key] = t
-        defer { inflight[key] = nil }
+        inflight[request] = t
+        defer { inflight[request] = nil }
         return try await t.value
     }
 }
@@ -114,7 +115,7 @@ extension DouyinBridge {
     /// 搜索类接口抖音额外校验浏览器页面环境，这几段脚本只在隐藏网页里跑（DYNativeJS.isPageOnly）
     private static let searchUserMap = #"""
     const uumap = u => u ? ({ name: u.nickname || '', avatar: first(u.avatar_thumb) || first(u.avatar_medium) || first(u.avatar_larger),
-      secUid: u.sec_uid || '', uid: u.uid ? String(u.uid) : '', uniqueId: u.unique_id || u.short_id || '',
+      secUid: u.sec_uid || '', uid: typeof u.uid === 'string' ? u.uid : (Number.isSafeInteger(u.uid) ? String(u.uid) : (u.uid_str || '')), uniqueId: String(u.unique_id || u.short_id || ''),
       followers: u.follower_count || 0, followersText: u.follower_count_str || '', signature: u.signature || '',
       verify: u.custom_verify || u.enterprise_verify_reason || '', liveRoomID: u.room_id_str || (u.room_id ? String(u.room_id) : '') }) : null;
     // 翻页游标「offset|search_id」：第二页起必须带第一页的 search_id（= log_pb.impr_id），网页版翻页就是这么带的；
@@ -124,26 +125,33 @@ extension DouyinBridge {
       query_correct_type: '1', is_filter_search: '0', from_group_id: '', offset: off, count: off === '0' ? '20' : '10',
       need_filter_settings: off === '0' ? '1' : '0', list_type: 'single' }, sid ? { search_id: sid } : {}, extra || {}));
     const nextCur = d => String(d.cursor ?? 0) + '|' + (sid || (d.log_pb && d.log_pb.impr_id) || (d.extra && d.extra.logid) || '');
-    const okA = a => a && (a.video || a.images) && !a.is_ads;
+    const okA = a => a && (typeof a.aweme_id === 'string' && a.aweme_id || Number.isSafeInteger(a.aweme_id)) && (a.video || Array.isArray(a.images) && a.images.length) && !a.is_ads && !a.raw_ad_data;
+    const nextPage = d => !!d.has_more && d.cursor != null && String(d.cursor) !== off;
+    const searchData = r => {
+      const parsed = parse(r.t);
+      return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+        ? parsed : { status_code: r.s === 200 ? -1 : null, status_msg: '搜索响应格式错误' };
+    };
     const diag = (r, d) => ({ nil: (d.search_nil_info && (d.search_nil_info.search_nil_type || d.search_nil_info.search_nil_item)) || null,
       keys: Object.keys(d).slice(0, 10).join('|'), len: (r.t || '').length, vc: !!(r.h && /bdturing/i.test(String(r.h))) });
     """#
 
     static let searchGeneralJS = searchUserMap + #"""
     const r = await req('GET', '/aweme/v1/web/general/search/single/?' + sq('aweme_general'));
-    const d = parse(r.t) || {};
+    const d = searchData(r);
     const data = Array.isArray(d.data) ? d.data : [];
-    const items = data.filter(x => x && x.type === 1 && okA(x.aweme_info)).map(x => mapA(x.aweme_info));
-    const users = data.filter(x => x && x.type === 4).flatMap(x => (x.user_list || []).map(u => uumap(u && u.user_info))).filter(Boolean);
-    const guide = (d.guide_search_words || []).map(w => w && w.word).filter(w => typeof w === 'string' && w);
-    return JSON.stringify({ status: r.s, code: d.status_code ?? null, msg: d.status_msg || null, diag: diag(r, d), items, users, guide, cursor: nextCur(d), hasMore: !!d.has_more });
+    // 保留服务器排序，只提取综合页实际返回的作品、用户及搜索词。
+    const items = data.filter(x => x && !x.is_ads && !x.raw_ad_data).map(x => x.aweme_info || x.aweme).filter(okA).map(mapA);
+    const users = data.filter(x => x && !x.is_ads && Array.isArray(x.user_list)).flatMap(x => x.user_list.map(u => uumap(u && u.user_info))).filter(u => u && (u.secUid || u.uid));
+    const guide = [...new Set((Array.isArray(d.guide_search_words) ? d.guide_search_words : []).map(w => w && w.word).filter(w => typeof w === 'string' && w))];
+    return JSON.stringify({ status: r.s, code: d.status_code ?? null, msg: d.status_msg || null, diag: diag(r, d), items, users, guide, cursor: nextCur(d), hasMore: nextPage(d) });
     """#
 
     static let searchUserJS = searchUserMap + #"""
     const r = await req('GET', '/aweme/v1/web/discover/search/?' + sq('aweme_user_web'));
-    const d = parse(r.t) || {};
-    const items = (d.user_list || []).map(u => uumap(u && u.user_info)).filter(Boolean);
-    return JSON.stringify({ status: r.s, code: d.status_code ?? null, msg: d.status_msg || null, diag: diag(r, d), items, cursor: nextCur(d), hasMore: !!d.has_more });
+    const d = searchData(r);
+    const items = (Array.isArray(d.user_list) ? d.user_list : []).map(u => uumap(u && u.user_info)).filter(u => u && (u.secUid || u.uid));
+    return JSON.stringify({ status: r.s, code: d.status_code ?? null, msg: d.status_msg || null, diag: diag(r, d), items, cursor: nextCur(d), hasMore: nextPage(d) });
     """#
 
     static let searchLiveJS = searchUserMap + #"""
@@ -163,7 +171,7 @@ extension DouyinBridge {
     """#
 
     private static func searchError(status: Int, code: Int?, msg: String?) -> Error? {
-        if code == 8 || code == 2483 || (msg ?? "").contains("未登录") { return DYError.bad(DYSearchGate.loginRequiredMessage) }
+        if code == 8 || code == 2483 || ((msg ?? "").contains("未登录") || (msg ?? "").contains("请先登录")) { return DYError.bad(DYSearchGate.loginRequiredMessage) }
         if status < 0 { return DYError.bad("搜索连接失败，请稍后重试") }
         if status != 200 { return DYError.blocked("HTTP \(status)") }
         if let code, code != 0 { return DYError.bad(msg.flatMap { $0.isEmpty ? nil : $0 } ?? "搜索暂不可用（\(code)）") }
