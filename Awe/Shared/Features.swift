@@ -6,7 +6,7 @@ enum PlaybackSettings {
     static let immersiveKey = "playback.immersive"
     /// 完全沉浸：清屏再进一步，全部界面、玻璃条与状态栏都隐藏
     static var immersive: Bool { UserDefaults.standard.object(forKey: immersiveKey) as? Bool ?? false }
-/// 玻璃条尺寸：设置里可调，默认等于现在的尺寸，升级后外观不变
+    /// 玻璃条尺寸：设置里可调，默认等于现在的尺寸，升级后外观不变
     static let glassBarWidthKey = "playback.glassBarWidth"
     static let glassBarHeightKey = "playback.glassBarHeight"
     static let glassBarDefaultWidth: Double = 460
