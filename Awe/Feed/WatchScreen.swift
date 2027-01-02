@@ -539,7 +539,7 @@ struct WatchScreen: View {
     private func openLive(_ room: LiveRoom) {
         guard model.pool.endedLiveID != room.id else { return }
         let preview = LivePreviewHandoff(room: room, pool: model.pool)
-        router.open(.live(room, preview: preview))
+        router.open(.live(room, source: "panel", profile: glass, preview: preview))
     }
 
     /// 面板收起来，玻璃条变成输入框

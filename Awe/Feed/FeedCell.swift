@@ -43,7 +43,7 @@ final class FeedCell: UICollectionViewCell {
         cover.clipsToBounds = true
         card.clipsToBounds = true
         card.isUserInteractionEnabled = false
-        [cover, video].forEach(canvas.addSubview)
+        [video, cover].forEach(canvas.addSubview)
         card.addSubview(canvas)
         [card, gallery].forEach(zoomer.addSubview)
         [ambient, zoomer, danmaku, pauseMark].forEach(contentView.addSubview)
@@ -67,18 +67,34 @@ final class FeedCell: UICollectionViewCell {
         guard post?.id != p.id else { return }
         post = p
         unzoom(animated: false)
+        video.onLiveRect = nil
+        video.onLiveCover = nil
         video.show(nil)
         let live = p.live != nil
         contentView.backgroundColor = AmbientView.base
         ambient.isHidden = false
         ambient.show(p.poster)
+        cover.layer.removeAllAnimations()
         cover.alpha = 1
-        video.onLiveReady = { [weak self] in
-            guard let self, self.post?.id == p.id else { return }
-            UIView.animate(withDuration: 0.22) { self.cover.alpha = 0 }
-        }
-        cover.contentMode = live ? .scaleAspectFit : .scaleAspectFill
+        cover.isHidden = p.isGallery
+        cover.frame = canvas.bounds
+        cover.contentMode = .scaleAspectFill
         cover.load(p.isGallery ? nil : p.live?.cover ?? p.cover, pixels: 1280)
+        if live {
+            // 直播的封面只做上层遮罩：首帧未到时盖住，出帧后淡出，失帧或返回时再恢复。
+            canvas.bringSubviewToFront(cover)
+            video.onLiveRect = { [weak self] rect in
+                guard let self, self.post?.id == p.id else { return }
+                self.cover.frame = rect
+            }
+            video.onLiveCover = { [weak self] visible, animated in
+                guard let self, self.post?.id == p.id else { return }
+                self.showLiveCover(visible, animated: animated)
+            }
+        } else {
+            // 普通视频仍把封面垫在下面，由 AVPlayerLayer 的第一帧自然盖住。
+            canvas.insertSubview(cover, belowSubview: video)
+        }
         gallery.isHidden = !p.isGallery
         gallery.show(p.isGallery ? p : nil)
         video.isHidden = p.isGallery
@@ -92,8 +108,24 @@ final class FeedCell: UICollectionViewCell {
         post = nil
         obstruction = 0
         dock = 0
+        video.onLiveRect = nil
+        video.onLiveCover = nil
         video.show(nil)
+        cover.layer.removeAllAnimations()
+        cover.alpha = 1
         gallery.show(nil)
+    }
+
+    private func showLiveCover(_ visible: Bool, animated: Bool) {
+        let target: CGFloat = visible ? 1 : 0
+        guard animated, !UIAccessibility.isReduceMotionEnabled else {
+            cover.layer.removeAllAnimations()
+            cover.alpha = target
+            return
+        }
+        UIView.animate(withDuration: visible ? 0.12 : 0.14, delay: 0, options: [.curveEaseOut, .beginFromCurrentState, .allowUserInteraction]) {
+            self.cover.alpha = target
+        }
     }
 
     func setPaused(_ on: Bool, animated: Bool = true) {
@@ -121,7 +153,7 @@ final class FeedCell: UICollectionViewCell {
             card.frame = liveStage
             canvas.transform = .identity
             canvas.frame = card.bounds
-            cover.frame = canvas.bounds
+            cover.frame = liveCoverRect(in: canvas.bounds)
             video.frame = canvas.bounds
             zoom.mediaFrame = liveStage
             pauseMark.sizeToFit()
@@ -162,6 +194,16 @@ final class FeedCell: UICollectionViewCell {
         danmaku.alpha = r.width < 240 || isClean ? 0 : 1
         pauseMark.sizeToFit()
         pauseMark.center = CGPoint(x: dock > 0 && post?.isGallery == false ? r.midX : stage.midX, y: stage.midY)
+    }
+
+    /// 流尺寸到达前先按直播方向对齐封面，避免封面从整屏尺寸突然跳到实际画面区域。
+    private func liveCoverRect(in bounds: CGRect) -> CGRect {
+        guard bounds.width > 0, bounds.height > 0 else { return bounds }
+        let aspect: CGFloat = post?.live?.isPortrait == false ? 16.0 / 9.0 : 9.0 / 16.0
+        let size = aspect > bounds.width / bounds.height
+            ? CGSize(width: bounds.width, height: bounds.width / aspect)
+            : CGSize(width: bounds.height * aspect, height: bounds.height)
+        return CGRect(x: bounds.midX - size.width / 2, y: bounds.midY - size.height / 2, width: size.width, height: size.height)
     }
 
     // MARK: 放大

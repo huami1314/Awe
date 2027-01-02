@@ -51,8 +51,8 @@ enum Route: Hashable {
     case feed
     /// 全屏看一条流。命名空间是它从哪面墙上放大出来的
     case watch(FeedModel, Namespace.ID)
-    /// 直播间、转场来源和本次进房借用的预览
-    case live(LiveRoom, profile: Namespace.ID? = nil, preview: LivePreviewHandoff? = nil)
+    /// 直播间、缩放转场、来源标识和本次进房借用的预览
+    case live(LiveRoom, source: String = "profile-live", profile: Namespace.ID? = nil, preview: LivePreviewHandoff? = nil)
     case post(String)
     case listen(Listener)
     case author(Author)
@@ -210,11 +210,11 @@ struct RootView: View {
         case .watch(let model, let from):
             WatchScreen(model: model, isFront: router.path.last == route)
                 .navigationTransition(.zoom(sourceID: model.current?.id ?? "", in: from))
-        case .live(let room, let profile, let preview):
+        case .live(let room, let source, let profile, let preview):
             if let profile {
-                LiveRoomScreen(room: room, preview: preview).navigationTransition(.zoom(sourceID: "profile-live", in: profile))
+                LiveRoomScreen(room: room, preview: preview).navigationTransition(.zoom(sourceID: source, in: profile))
             } else {
-                // 直播频道和卡片墙都用系统侧滑，避免缩放转场把捏合识别为退房。
+                // 卡片墙保留系统侧滑，避免缩放转场把捏合识别为退房。
                 LiveRoomScreen(room: room, preview: preview)
             }
         case .listen(let l): ListenScreen(listener: l, isFront: router.path.last == route)

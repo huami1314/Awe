@@ -3,7 +3,7 @@ import AweCore
 import Foundation
 
 /// 从视频流里的直播卡片进入直播间时，把预览正在使用的播放器交给直播间。
-/// 这样点进去画面不重拉、不黑屏，直播间里的弹幕和操作再异步加载。
+/// 同一房间直接延续现有直播流，进房身份只用于弹幕和互动数据，不触发重新解析或起播。
 @MainActor
 final class LivePreviewHandoff: Hashable {
     nonisolated static func == (lhs: LivePreviewHandoff, rhs: LivePreviewHandoff) -> Bool { lhs === rhs }

@@ -11,6 +11,8 @@ final class DYLiveFLV: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     /// 都在主线程回调
     var onState: (@MainActor (Int, State) -> Void)?
     var onSize: (@MainActor (Int, CGSize) -> Void)?
+    /// 换线清空显示层时回调，避免复用播放层时把上一场的 ready 状态当成新房间首帧
+    var onCleared: (@MainActor (Int) -> Void)?
 
     // 以下全部只在 queue 上碰
     private let queue = DispatchQueue(label: "awe.live", qos: .userInitiated)
@@ -274,7 +276,13 @@ final class DYLiveFLV: NSObject, URLSessionDataDelegate, @unchecked Sendable {
         nextAudio = nil
         isPlaying = false
         sync.setRate(0, time: .zero)
-        if clearPicture { video.flush(removingDisplayedImage: true) {} } else { video.flush() }
+        if clearPicture {
+            let token = generation
+            Task { @MainActor [weak self] in self?.onCleared?(token) }
+            video.flush(removingDisplayedImage: true) {}
+        } else {
+            video.flush()
+        }
         audio.flush()
     }
 

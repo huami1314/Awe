@@ -14,9 +14,65 @@ private struct ProfileVisit {
     let fromAudience: Bool
 }
 
+/// SwiftUI 的 onDisappear 可能早于返回转场结束。这里等转场真正完成后再归还预览，
+/// 返回手势经过信息流时先完整显示直播间封面。
+private struct LiveExitCoordinator: UIViewControllerRepresentable {
+    let begin: () -> Void
+    let cancel: () -> Void
+    let completion: () -> Void
+
+    func makeUIViewController(context: Context) -> Probe { Probe() }
+    func updateUIViewController(_ controller: Probe, context: Context) {
+        controller.begin = begin
+        controller.cancel = cancel
+        controller.completion = completion
+    }
+
+    final class Probe: UIViewController {
+        var begin: (() -> Void)?
+        var cancel: (() -> Void)?
+        var completion: (() -> Void)?
+        private var pending = false
+
+        override func viewWillDisappear(_ animated: Bool) {
+            super.viewWillDisappear(animated)
+            begin?()
+            if let transition = transitionCoordinator {
+                pending = true
+                transition.animate(alongsideTransition: nil) { [weak self] context in
+                    guard !context.isCancelled else {
+                        self?.pending = false
+                        self?.cancel?()
+                        return
+                    }
+                    self?.complete()
+                }
+            } else if animated {
+                pending = true
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) { [weak self] in self?.complete() }
+            } else {
+                pending = true
+                complete()
+            }
+        }
+
+        override func viewDidDisappear(_ animated: Bool) {
+            super.viewDidDisappear(animated)
+            complete()
+        }
+
+        private func complete() {
+            guard pending else { return }
+            pending = false
+            completion?()
+        }
+    }
+}
+
 /// 直播间，上下滑换下一间
 struct LiveRoomScreen: View {
     @Environment(AweClient.self) private var client
+    @Environment(Router.self) private var router
     @State private var rooms: [LiveRoom]
     @State private var current: String
     @State private var position: ScrollPosition
@@ -28,6 +84,8 @@ struct LiveRoomScreen: View {
     private let initialRoomID: String
     private let preview: LivePreviewHandoff?
     @State private var profileVisit: ProfileVisit?
+    /// 返回转场已经开始。此时页面仍可能短暂收到场景变化，不再允许进入直播后台播放。
+    @State private var exiting = false
 
     init(room: LiveRoom, preview: LivePreviewHandoff?) {
         let all = LiveLineup.rooms
@@ -47,7 +105,7 @@ struct LiveRoomScreen: View {
                     ForEach(rooms) { r in
                         LivePage(room: r, isCurrent: r.id == current, box: box, safe: safe, fold: geo.fold, writes: $writes, lockedRoom: $lockedRoom,
                                  defaultIdentity: LiveGuest.shared.defaultIdentity(session: client.session),
-                                 sharedPlayer: r.id == initialRoomID ? preview?.player : nil, profileVisit: $profileVisit)
+                                 sharedPlayer: r.id == initialRoomID ? preview?.player : nil, profileVisit: $profileVisit, exiting: exiting)
                             .frame(width: box.width, height: box.height)
                             .clipped()
                     }
@@ -68,17 +126,39 @@ struct LiveRoomScreen: View {
             .ignoresSafeArea()
         }
         .background(Color(AmbientView.base))
+        .background {
+            LiveExitCoordinator(
+                begin: {
+                    guard profileVisit == nil else { return }
+                    if let last = router.path.last, case .author = last { return }
+                    exiting = true
+                },
+                cancel: { exiting = false },
+                completion: {
+                    guard profileVisit == nil, let preview else { return }
+                    if let last = router.path.last, case .author = last { return }
+                    preview.finish()
+                }
+            )
+        }
         .background { LiveBackGesture().allowsHitTesting(false) }
         .immersive()
         // 抖音直播间不显示时间和电量，顶上整行留给主播和观众
         .toolbarVisibility(.hidden, for: .navigationBar)
         .statusBarHidden()
         .task(id: current) {
-            prefetchNearby()
             if preview == nil { client.warmUpLiveEntry() }
             await more()
         }
-        .onDisappear { if profileVisit == nil { preview?.finish() } }
+        // 极少数导航容器不会把子控制器的转场结束回调继续转发，这里做最终兜底。
+        // 正常路径下 LiveExitCoordinator 已经归还播放器，重复调用不会执行第二次。
+        .onDisappear {
+            guard profileVisit == nil else { return }
+            Task {
+                try? await Task.sleep(for: .milliseconds(600))
+                preview?.finish()
+            }
+        }
     }
 
     private func keyboard(_ e: EdgeInsets) -> EdgeInsets {
@@ -98,13 +178,6 @@ struct LiveRoomScreen: View {
         let have = Set(rooms.map(\.id))
         rooms += next.filter { !have.contains($0.id) }
     }
-
-    /// 当前和后面两间提前解析游客线路，连续上下滑时不必每间都重新等网页签名。
-    private func prefetchNearby() {
-        guard let i = rooms.firstIndex(where: { $0.id == current }) else { return }
-        let end = min(rooms.endIndex, i + 3)
-        client.prefetchLive(Array(rooms[i..<end]))
-    }
 }
 
 /// 一间：左上主播，右上观众，左下聊天，底部输入。横滑画面清屏或还原
@@ -117,6 +190,7 @@ private struct LivePage: View {
     @Binding var writes: Bool
     @Binding var lockedRoom: String?
     private let isSharedPlayer: Bool
+    private let exiting: Bool
 
     @Environment(AweClient.self) private var client
     @Environment(Router.self) private var router
@@ -130,6 +204,7 @@ private struct LivePage: View {
     @State private var audiencePosition = ScrollPosition(idType: String.self)
     @State private var selectedViewer: Author?
     @Binding var profileVisit: ProfileVisit?
+    @State private var left = false
     @State private var entryTask: Task<Void, Never>?
     private enum Mode { case normal, clear, pip }
     @State private var mode = Mode.normal
@@ -157,13 +232,14 @@ private struct LivePage: View {
     @State private var background: Background?
     @State private var uiShown = false
 
-    init(room: LiveRoom, isCurrent: Bool, box: CGSize, safe: EdgeInsets, fold: Fold?, writes: Binding<Bool>, lockedRoom: Binding<String?>, defaultIdentity: LiveIdentity, sharedPlayer: LivePlayer?, profileVisit: Binding<ProfileVisit?>) {
+    init(room: LiveRoom, isCurrent: Bool, box: CGSize, safe: EdgeInsets, fold: Fold?, writes: Binding<Bool>, lockedRoom: Binding<String?>, defaultIdentity: LiveIdentity, sharedPlayer: LivePlayer?, profileVisit: Binding<ProfileVisit?>, exiting: Bool) {
         self.room = room
         self.isCurrent = isCurrent
         self.box = box
         self.safe = safe
         self.fold = fold
         self.isSharedPlayer = sharedPlayer != nil
+        self.exiting = exiting
         self._writes = writes
         self._lockedRoom = lockedRoom
         self._profileVisit = profileVisit
@@ -231,14 +307,16 @@ private struct LivePage: View {
         ZStack(alignment: .topLeading) {
             ZStack {
                 Ambient(url: room.cover)
-                if !player.hasVideoFrame {
-                    RemoteImage(url: room.cover, pixels: 1280).opacity(0.5)
-                        .frame(width: p.media.width, height: p.media.height).clipped().position(x: p.media.midX, y: p.media.midY)
-                }
                 LiveCanvas(layer: player.layer, media: p.media, chat: isClear || flies ? .zero : chatFrame,
                            enabled: isCurrent && !writes && !showsAudience, ready: mode == .pip,
                            spread: preparePiP, restore: restore, slide: slide, startPiP: startPiP)
                     .frame(width: box.width, height: box.height)
+                // 封面是独立的上层遮罩，出帧后轻淡、失帧时恢复，不参与直播层的显隐。
+                RemoteImage(url: room.cover, pixels: 1280)
+                    .frame(width: p.media.width, height: p.media.height).clipped().position(x: p.media.midX, y: p.media.midY)
+                    .opacity(player.hasVideoFrame ? 0 : 0.5)
+                    .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: player.hasVideoFrame)
+                    .allowsHitTesting(false)
                 picture.frame(width: p.media.width, height: p.media.height).clipped().position(x: p.media.midX, y: p.media.midY)
             }
             .contentShape(.rect)
@@ -299,11 +377,12 @@ private struct LivePage: View {
                 followState = .unknown
                 return
             }
+            left = false
             guard entryTask == nil else { return }
-            if !isSharedPlayer { try? await Task.sleep(for: .milliseconds(60)) }
+            if !isSharedPlayer { try? await Task.sleep(for: .milliseconds(200)) }
             guard !Task.isCancelled, isCurrent else { return }
             // 没开后台播放时，退到后台就不在后台偷偷连流
-            if phase == .background, !backgroundPlayback { return }
+            if exiting || (phase == .background && !backgroundPlayback) { return }
             // 主页盖住直播间会取消视图任务，正在解析的线路仍属于本次进房。
             entryTask = Task { await enter() }
         }
@@ -327,7 +406,7 @@ private struct LivePage: View {
             if phase == .background { backgroundWithoutPiP() }
         }
         .task(id: phase == .background && mode == .pip && !pip.active) {
-            guard phase == .background, mode == .pip, !pip.active else { return }
+            guard phase == .background, mode == .pip, !pip.active, !exiting, !left else { return }
             // 系统关闭了自动画中画时，恢复用户原来的后台播放偏好。
             try? await Task.sleep(for: .seconds(1.5))
             guard !Task.isCancelled, !pip.active else { return }
@@ -349,6 +428,17 @@ private struct LivePage: View {
         }
         // 允许后台播放时，控制中心等短暂失活无需清空视频队列。
         .onChange(of: phase) { old, new in phaseChanged(from: old, to: new) }
+        .onChange(of: exiting) { _, leaving in
+            guard isCurrent, !visitingProfile else { return }
+            if leaving {
+                if phase == .background || UIApplication.shared.applicationState == .background {
+                    leave(keepPreview: false)
+                }
+            } else if left, phase == .active, entryTask == nil {
+                // 返回手势被取消，恢复当前直播间。
+                resumeAfterCancelledExit()
+            }
+        }
         .onChange(of: chat.hasEnded) { _, ended in
             if ended {
                 player.markEnded(room.id)
@@ -359,17 +449,26 @@ private struct LivePage: View {
             }
         }
         .onChange(of: player.audioUnavailable, initial: true) { _, unavailable in
-            if isCurrent, unavailable, pause == nil { pausePlayback(.interruption) }
+            if isCurrent, !exiting, !left, unavailable, pause == nil { pausePlayback(.interruption) }
         }
         .onReceive(AudioSession.events, perform: handleAudio)
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.willEnterForegroundNotification)) { _ in
-            guard isCurrent, !visitingProfile, backgroundPlayback else { return }
+            guard isCurrent, !visitingProfile, !exiting, !left, backgroundPlayback else { return }
             resumeFromBackgroundIfNeeded()
         }
     }
 
     private func phaseChanged(from old: ScenePhase, to new: ScenePhase) {
         guard isCurrent, !visitingProfile else { return }
+        if exiting {
+            if new == .background { leave(keepPreview: false) }
+            return
+        }
+        if left {
+            if new == .background { leave(keepPreview: false) }
+            else if new == .active { resumeAfterCancelledExit() }
+            return
+        }
         // 来电或其他 App 占用音频时，系统可能只发 began。回到直播间再尝试取得会话。
         if new == .active, pause == .interruption { resumePlayback() }
         if new != .active, !backgroundPlayback, !pip.active { cancelAudioRecovery() }
@@ -390,6 +489,12 @@ private struct LivePage: View {
             if old == .background { resumeFromBackgroundIfNeeded() }
         default: player.setSuspended(true)
         }
+    }
+
+    private func resumeAfterCancelledExit() {
+        guard isCurrent, left, entryTask == nil, phase == .active else { return }
+        left = false
+        entryTask = Task { await enter() }
     }
 
     // MARK: 清屏与画中画
@@ -481,7 +586,7 @@ private struct LivePage: View {
     }
 
     private func backgroundWithoutPiP() {
-        guard isCurrent, background == nil else { return }
+        guard isCurrent, !exiting, !left, background == nil else { return }
         if backgroundPlayback {
             background = .audioOnly
             player.enterBackgroundAudio()
@@ -495,6 +600,7 @@ private struct LivePage: View {
 
     /// 返回信息流时把预览交还给原来的播放器，锁屏上点关闭则一起停掉。
     private func leave(keepPreview: Bool = true) {
+        left = true
         cancelAudioRecovery()
         entryTask?.cancel()
         entryTask = nil
@@ -502,10 +608,12 @@ private struct LivePage: View {
         mode = .normal
         clearProgress = 0
         settling = false
+        background = nil
         if lockedRoom == room.id { lockedRoom = nil }
         LiveActivityController.shared.end(ifOwner: activityOwner)
         connectToken += 1
-        if !isSharedPlayer || !keepPreview || pause != nil { player.close() }
+        let keep = keepPreview && phase != .background && UIApplication.shared.applicationState != .background
+        if !isSharedPlayer || !keep || pause != nil { player.close() }
         chat.close()
     }
 
@@ -529,7 +637,7 @@ private struct LivePage: View {
     }
 
     private func resumePlayback() {
-        guard isCurrent, !visitingProfile, pause != nil, !chat.hasEnded, audioRecovery == nil,
+        guard isCurrent, !visitingProfile, !exiting, !left, pause != nil, !chat.hasEnded, audioRecovery == nil,
               phase == .active || backgroundPlayback || pip.active else { return }
         audioRecovery = Task {
             let active = await AudioSession.reactivate()
@@ -595,6 +703,7 @@ private struct LivePage: View {
 
     private func enter() async {
         guard !Task.isCancelled else { return }
+        // 这里只确定聊天和互动所用的数据身份；同一房间的现有直播流继续播放。
         let next = LiveGuest.shared.defaultIdentity(session: client.session)
         identity = next
         await connect(next)
@@ -609,14 +718,15 @@ private struct LivePage: View {
             guard token == connectToken, !Task.isCancelled else { return }
             await chat.open(room, identity: next)
         }
-        if !(isSharedPlayer && player.isActive(for: room.id, identity: next)) {
+        // 同一房间的直播流直接复用，不看身份。身份只影响聊天和互动数据。
+        if !player.isActive(for: room.id) {
             await openStream(next, refresh: refresh)
         }
         guard token == connectToken, isCurrent, !Task.isCancelled else {
             chatTask.cancel()
             return
         }
-        if backgroundPlayback {
+        if backgroundPlayback, !exiting, !left {
             if background == .audioOnly { player.enterBackgroundAudio() }
             if player.error != nil { LiveActivityController.shared.end(ifOwner: activityOwner) }
             else { presentBackgroundActivity() }
@@ -640,19 +750,15 @@ private struct LivePage: View {
         defer { switching = false }
         connectToken += 1
         let token = connectToken
-        player.close()
         chat.close()
         followState = .unknown
         if writes { writes = false }
         audiencePosition = ScrollPosition(idType: String.self)
         identity = target
-        async let stream: Void = openStream(target)
         await chat.open(room, identity: target)
-        await stream
         guard token == connectToken, isCurrent else { return }
-        if backgroundPlayback { presentBackgroundActivity() }
+        if backgroundPlayback, !exiting, !left { presentBackgroundActivity() }
         await refreshFollow()
-        if let e = player.error { router.say("切换身份失败：\(e)") }
     }
 
     private func toggleIdentity() {
@@ -668,7 +774,7 @@ private struct LivePage: View {
 
     /// 退到后台继续播放时亮起灵动岛和锁屏卡片
     private func presentBackgroundActivity() {
-        guard backgroundPlayback, isCurrent, !visitingProfile, player.error == nil, !chat.hasEnded else { return }
+        guard backgroundPlayback, isCurrent, !visitingProfile, !exiting, !left, player.error == nil, !chat.hasEnded else { return }
         LiveActivityController.shared.present(owner: activityOwner, room: room, isPaused: pause != nil, onToggle: {
             if pause == nil { pausePlayback(.manual) } else { resumePlayback() }
         }, onClose: {
@@ -678,7 +784,7 @@ private struct LivePage: View {
     }
 
     private func handleAudio(_ event: AudioSession.Event) {
-        guard isCurrent, !chat.hasEnded else { return }
+        guard isCurrent, !exiting, !left, !chat.hasEnded else { return }
         switch event {
         case .outputLost:
             pausePlayback(.manual)
