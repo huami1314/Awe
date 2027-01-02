@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 import AVFoundation
 import AweCore
-import Combine
 import UIKit
 
 /// 只负责显示画面。换播放器时新画面叠在旧画面上面，等它真有帧了才撤掉旧的，所以不会黑一下。
@@ -11,6 +10,10 @@ final class VideoView: UIView, PlayerSurface {
     /// 现在显示的那一层，小窗要跟着它
     var current: AVPlayerLayer? { layers.last }
     var onSwap: (() -> Void)?
+    /// 直播层实际绘制范围。上层封面与它对齐，播放层始终即时显示。
+    var onLiveRect: ((CGRect) -> Void)?
+    /// 只控制封面遮罩；直播层自身不参与透明显隐。
+    var onLiveCover: ((Bool, Bool) -> Void)?
     var gravity: AVLayerVideoGravity = .resizeAspect {
         didSet { if gravity != oldValue { layers.forEach { $0.videoGravity = gravity } } }
     }
@@ -18,12 +21,10 @@ final class VideoView: UIView, PlayerSurface {
     func show(_ player: AVPlayer?) {
         guard let player else {
             ready = nil
-            liveReady = nil
-            layer.removeAnimation(forKey: "opacity")
-            alpha = 1
             // 画面层只有一份，可能已经给了别的页
             if stream?.superlayer === layer { stream?.removeFromSuperlayer() }
             stream = nil
+            liveSize = nil
             layers.forEach { $0.player = nil; $0.removeFromSuperlayer() }
             layers = []
             return
@@ -45,36 +46,33 @@ final class VideoView: UIView, PlayerSurface {
     }
 
     private weak var stream: CALayer?
-    private var liveReady: AnyCancellable?
+    private var liveSize: CGSize?
 
-    func show(live l: CALayer) {
-        guard stream !== l || l.superlayer !== layer else { return }
+    func showLiveCover(_ visible: Bool, animated: Bool) {
+        onLiveCover?(visible, animated)
+    }
+
+    func show(live l: CALayer, size: CGSize?) {
+        if stream === l, l.superlayer === layer {
+            liveSize = size
+            setNeedsLayout()
+            return
+        }
         show(nil)
         stream = l
+        liveSize = size
         let display = l as? AVSampleBufferDisplayLayer
-        // 先在封面下调整播放层尺寸和裁切方式，避免从直播间的位置跳回预览。
+        // 播放层从挂载起就保持可见；封面在它上面单独做淡入淡出，不会拖慢首帧。
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        alpha = display == nil ? 1 : 0
-        l.frame = bounds
+        alpha = 1
+        l.frame = liveFrame
+        l.backgroundColor = nil
+        l.isOpaque = false
         display?.videoGravity = .resizeAspect
         layer.addSublayer(l)
         CATransaction.commit()
-        guard let display else { return }
-        liveReady = NotificationCenter.default.publisher(for: .AVSampleBufferDisplayLayerReadyForDisplayDidChange, object: display)
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self, weak display] _ in
-                guard let self, let display, display.superlayer === self.layer, display.isReadyForDisplay else { return }
-                self.revealLive()
-            }
-        if display.isReadyForDisplay { revealLive() }
-    }
-
-    private func revealLive() {
-        liveReady = nil
-        UIView.animate(withDuration: UIAccessibility.isReduceMotionEnabled ? 0 : 0.34, delay: 0, options: [.curveEaseInOut, .allowUserInteraction]) {
-            self.alpha = 1
-        }
+        reportLiveFrame()
     }
 
     override func layoutSubviews() {
@@ -83,7 +81,23 @@ final class VideoView: UIView, PlayerSurface {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         layers.forEach { $0.frame = bounds }
-        if stream?.superlayer === layer { stream?.frame = bounds }
+        if stream?.superlayer === layer { stream?.frame = liveFrame }
         CATransaction.commit()
+        if stream != nil { reportLiveFrame() }
+    }
+
+    private func reportLiveFrame() {
+        guard let size = liveSize, size.width > 0, size.height > 0,
+              bounds.width > 0, bounds.height > 0 else { return }
+        onLiveRect?(liveFrame)
+    }
+
+    private var liveFrame: CGRect {
+        guard let size = liveSize, size.width > 0, size.height > 0,
+              bounds.width > 0, bounds.height > 0 else { return bounds }
+        let scale = min(bounds.width / size.width, bounds.height / size.height)
+        let fitted = CGSize(width: size.width * scale, height: size.height * scale)
+        return CGRect(x: bounds.midX - fitted.width / 2, y: bounds.midY - fitted.height / 2,
+                      width: fitted.width, height: fitted.height)
     }
 }

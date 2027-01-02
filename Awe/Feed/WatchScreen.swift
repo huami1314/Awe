@@ -106,6 +106,10 @@ struct WatchScreen: View {
                 if !model.posts.isEmpty {
                     HeartLayer(hearts: hearts)
                 }
+                if isFront, scenePhase == .active, !isSwiping, !showsPanel, !writes, !showsTools,
+                   !channelMenuOpen, !router.showsLogin, let room = model.current?.live {
+                    LivePreviewNotice(model: model, roomID: room.id).id(room.id)
+                }
                 if isMain, router.stream == .nearby, Locator.shared.city == nil { CityMissing() } else { FeedPlaceholder(model: model) }
                 if fold == nil, let post = model.current {
                     let box = CGSize(width: width, height: full)
@@ -462,7 +466,7 @@ struct WatchScreen: View {
     }
 
     private func step(_ name: String, _ symbol: String, _ by: Int) -> some View {
-        Button(name, systemImage: symbol) { model.onStep?(by) }
+        Button(name, systemImage: symbol) { _ = model.onStep?(by) }
             .labelStyle(.iconOnly).font(.system(size: 16, weight: .semibold)).buttonStyle(.plain)
             .frame(width: 44, height: 44).contentShape(.circle)
             .glassEffect(.regular, in: .circle)
@@ -537,8 +541,9 @@ struct WatchScreen: View {
 
     /// 从视频流里的直播卡片进直播间：预览流直接交接过去，画面不重拉
     private func openLive(_ room: LiveRoom) {
+        guard model.pool.endedLiveID != room.id else { return }
         let preview = LivePreviewHandoff(room: room, pool: model.pool)
-        router.open(.live(room, preview: preview))
+        router.open(.live(room, source: "panel", profile: glass, preview: preview))
     }
 
     /// 面板收起来，玻璃条变成输入框
@@ -596,6 +601,38 @@ private struct SheetClosing: UIViewControllerRepresentable {
         }
         /// 这个回调里系统关着动画，下一轮再动
         private func fire() { DispatchQueue.main.async { [action] in action?() } }
+    }
+}
+
+/// 关播才自动翻页。线路暂时不可用时保留当前卡片，允许手动重试。
+private struct LivePreviewNotice: View {
+    let model: FeedModel
+    let roomID: String
+
+    var body: some View {
+        if model.pool.endedLiveID == roomID {
+            Label("直播已结束", systemImage: "play.slash")
+                .padding(.horizontal, 18).padding(.vertical, 12)
+                .glassEffect(.regular, in: .capsule)
+                .accessibilityLabel("直播已结束")
+                .allowsHitTesting(false)
+                .task(id: model.posts.indices.contains(model.index + 1)) {
+                    if !model.posts.indices.contains(model.index + 1), model.hasMore {
+                        await model.loadMore()
+                        return
+                    }
+                    do { try await Task.sleep(for: .seconds(1.2)) } catch { return }
+                    // 正在拖动或减速时等用户松手。划走后本页任务会取消。
+                    while !Task.isCancelled, model.current?.live?.id == roomID,
+                          model.pool.endedLiveID == roomID, model.posts.indices.contains(model.index + 1) {
+                        guard model.onStep?(1) == false else { return }
+                        do { try await Task.sleep(for: .milliseconds(200)) } catch { return }
+                    }
+                }
+        } else if model.pool.failedLiveID == roomID {
+            Button("重新加载直播", systemImage: "arrow.clockwise") { model.pool.retryLivePreview() }
+                .buttonStyle(.glass)
+        }
     }
 }
 

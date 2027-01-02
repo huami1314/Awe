@@ -347,8 +347,14 @@ public final class AweClient {
 
     // MARK: 直播
 
+    private func warmUpGuestLive() {
+        guard LiveGuest.shared.defaultIdentity(session: session) == .guest, LiveGuest.shared.isConfigured else { return }
+        Task { await DYLiveGuestRuntime.shared.warmUp() }
+    }
+
     public func liveRooms(reset: Bool) async throws -> [LiveRoom] {
-        try await wrap {
+        warmUpGuestLive()
+        return try await wrap {
             await DYGuest.ensure()
             return try await self.bridge.fetchLive(reset: reset).filter { !$0.isAudioOnly }.map(LiveRoom.init)
         }
@@ -356,6 +362,7 @@ public final class AweClient {
 
     /// 直播排成一条流来刷：每页是一个直播间的画面，点进去才是直播间
     public func livePosts(reset: Bool) async throws -> [Post] {
+        warmUpGuestLive()
         let session = generation
         return try await wrap {
             await DYGuest.ensure()
@@ -383,30 +390,40 @@ public final class AweClient {
 
     /// 关注列表里的房间只有封面没有播放地址，点开时再取
     public func resolve(_ room: LiveRoom, identity: LiveIdentity = .account, refresh: Bool = false) async throws -> LiveRoom {
-        // 配置了独立游客身份时，游客直播间按游客数据仓重新解析线路，不复用账号列表里的流地址
-        if identity == .guest, LiveGuest.shared.isConfigured {
-            guard let resolved = await DYLiveGuestRuntime.shared.resolve(webRid: room.webRid, refresh: refresh) else {
+        // 已有线路直接复用；需要重新解析时，已登录账号始终走账号 CDN。
+        // 游客身份只作用于弹幕、关注等互动数据，不在切换时重拉已有直播流。
+        if !refresh, !room.streams.isEmpty { return room }
+        let guest = session != .signedIn && identity == .guest && LiveGuest.shared.isConfigured
+        if !guest, !refresh, let hit = resolvedLiveRooms[room.id], Date.now.timeIntervalSince(hit.at) < 120 { return hit.room }
+        let sessionGeneration = generation
+        var webRid = room.webRid
+        if webRid.isEmpty, !room.id.isEmpty {
+            webRid = await DYLiveStatus.resolveWebRid(roomID: room.id, sec: room.owner.secUid ?? "") ?? ""
+            try Task.checkCancellation()
+            guard sessionGeneration == generation else { throw CancellationError() }
+        }
+        if guest {
+            guard let resolved = await DYLiveGuestRuntime.shared.resolve(webRid: webRid, refresh: refresh) else {
                 throw AweError.failed("无法以游客身份进入直播间")
             }
+            guard sessionGeneration == generation else { throw CancellationError() }
             return resolved
         }
-        if !room.streams.isEmpty, !refresh || room.webRid.isEmpty { return room }
-        let key = "\(identity.rawValue)|\(room.id)"
-        if !refresh, let hit = resolvedLiveRooms[key], Date.now.timeIntervalSince(hit.at) < 120 { return hit.room }
-        let r = await bridge.resolveFollowRoom(webRid: room.webRid)
+        if webRid.isEmpty { return room }
+        let r = await bridge.resolveFollowRoom(webRid: webRid)
+        guard sessionGeneration == generation else { throw CancellationError() }
         guard let first = r.items.first else {
             if refresh, r.kind == .requestFailed, !room.streams.isEmpty { return room }
-            throw AweError.failed("直播已结束")
+            throw AweError.failed("直播线路暂时不可用")
         }
         let resolved = LiveRoom(first)
-        resolvedLiveRooms[key] = (resolved, .now)
+        resolvedLiveRooms[room.id] = (resolved, .now)
         return resolved
     }
 
     /// 直播页出现时预热游客直播签名页，缩短点进直播间的时间
     public func warmUpLiveEntry() {
-        guard LiveGuest.shared.defaultIdentity(session: session) == .guest, LiveGuest.shared.isConfigured else { return }
-        Task { await DYLiveGuestRuntime.shared.warmUp() }
+        warmUpGuestLive()
     }
 
     // MARK: 消息

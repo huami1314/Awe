@@ -195,7 +195,7 @@ final class FeedPagerController: UIViewController, UICollectionViewDelegate {
             guard let self, let id = self.model.pool.currentID else { return }
             self.cells.object(forKey: id as NSString)?.setPaused(on)
         }
-        model.onStep = { [weak self] by in self?.step(by) }
+        model.onStep = { [weak self] by in self?.step(by) ?? false }
         // 开了自动播放：一条放完翻下一条；没开就循环当前这条
         model.pool.onReachEnd = { [weak self] in self?.advanceOnEnd() ?? false }
         apply(reset: true)

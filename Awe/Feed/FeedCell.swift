@@ -39,11 +39,11 @@ final class FeedCell: UICollectionViewCell {
         super.init(frame: frame)
         contentView.backgroundColor = AmbientView.base
         contentView.clipsToBounds = true
-        cover.contentMode = .scaleAspectFill
+        video.gravity = .resizeAspectFill
         cover.clipsToBounds = true
         card.clipsToBounds = true
         card.isUserInteractionEnabled = false
-        [cover, video].forEach(canvas.addSubview)
+        [video, cover].forEach(canvas.addSubview)
         card.addSubview(canvas)
         [card, gallery].forEach(zoomer.addSubview)
         [ambient, zoomer, danmaku, pauseMark].forEach(contentView.addSubview)
@@ -67,9 +67,34 @@ final class FeedCell: UICollectionViewCell {
         guard post?.id != p.id else { return }
         post = p
         unzoom(animated: false)
+        video.onLiveRect = nil
+        video.onLiveCover = nil
         video.show(nil)
-        cover.load(p.isGallery ? nil : p.live?.cover ?? p.cover, pixels: 1280)
+        let live = p.live != nil
+        contentView.backgroundColor = AmbientView.base
+        ambient.isHidden = false
         ambient.show(p.poster)
+        cover.layer.removeAllAnimations()
+        cover.alpha = 1
+        cover.isHidden = p.isGallery
+        cover.frame = canvas.bounds
+        cover.contentMode = .scaleAspectFill
+        cover.load(p.isGallery ? nil : p.live?.cover ?? p.cover, pixels: 1280)
+        if live {
+            // 直播的封面只做上层遮罩：首帧未到时盖住，出帧后淡出，失帧或返回时再恢复。
+            canvas.bringSubviewToFront(cover)
+            video.onLiveRect = { [weak self] rect in
+                guard let self, self.post?.id == p.id else { return }
+                self.cover.frame = rect
+            }
+            video.onLiveCover = { [weak self] visible, animated in
+                guard let self, self.post?.id == p.id else { return }
+                self.showLiveCover(visible, animated: animated)
+            }
+        } else {
+            // 普通视频仍把封面垫在下面，由 AVPlayerLayer 的第一帧自然盖住。
+            canvas.insertSubview(cover, belowSubview: video)
+        }
         gallery.isHidden = !p.isGallery
         gallery.show(p.isGallery ? p : nil)
         video.isHidden = p.isGallery
@@ -83,8 +108,24 @@ final class FeedCell: UICollectionViewCell {
         post = nil
         obstruction = 0
         dock = 0
+        video.onLiveRect = nil
+        video.onLiveCover = nil
         video.show(nil)
+        cover.layer.removeAllAnimations()
+        cover.alpha = 1
         gallery.show(nil)
+    }
+
+    private func showLiveCover(_ visible: Bool, animated: Bool) {
+        let target: CGFloat = visible ? 1 : 0
+        guard animated, !UIAccessibility.isReduceMotionEnabled else {
+            cover.layer.removeAllAnimations()
+            cover.alpha = target
+            return
+        }
+        UIView.animate(withDuration: visible ? 0.12 : 0.14, delay: 0, options: [.curveEaseOut, .beginFromCurrentState, .allowUserInteraction]) {
+            self.cover.alpha = target
+        }
     }
 
     func setPaused(_ on: Bool, animated: Bool = true) {
@@ -101,6 +142,24 @@ final class FeedCell: UICollectionViewCell {
         zoomer.bounds = bounds
         zoomer.center = CGPoint(x: bounds.midX, y: bounds.midY)
         let stage = stageRect
+        if post?.live != nil {
+            // 竖屏刷到横屏直播时，把画面中轴放在 44% 屏高处，和信息流里的横屏视频保持同一视觉重心。
+            // 只移动信息流预览；进入直播间后仍使用直播间自己的布局。
+            let liftsPreview = obstruction == 0 && stage.height > stage.width && post?.live?.isPortrait == false
+            let targetMidY = stage.minY + stage.height * 0.44
+            let liveStage = liftsPreview
+                ? stage.offsetBy(dx: 0, dy: targetMidY - stage.midY)
+                : stage
+            card.frame = liveStage
+            canvas.transform = .identity
+            canvas.frame = card.bounds
+            cover.frame = liveCoverRect(in: canvas.bounds)
+            video.frame = canvas.bounds
+            zoom.mediaFrame = liveStage
+            pauseMark.sizeToFit()
+            pauseMark.center = CGPoint(x: liveStage.midX, y: liveStage.midY)
+            return
+        }
         if post?.isGallery == true {
             gallery.frame = CGRect(x: 0, y: stage.minY, width: stage.width + systemRight, height: stage.height)
             gallery.place = { [weak self] aspect in
@@ -119,7 +178,6 @@ final class FeedCell: UICollectionViewCell {
             canvas.bounds.size = full
             cover.frame = canvas.bounds
             video.frame = canvas.bounds
-            video.gravity = .resizeAspectFill
         }
         canvas.center = CGPoint(x: r.width / 2, y: r.height / 2)
         let k = fill(r.size).width / max(canvas.bounds.width, 1)
@@ -136,6 +194,16 @@ final class FeedCell: UICollectionViewCell {
         danmaku.alpha = r.width < 240 || isClean ? 0 : 1
         pauseMark.sizeToFit()
         pauseMark.center = CGPoint(x: dock > 0 && post?.isGallery == false ? r.midX : stage.midX, y: stage.midY)
+    }
+
+    /// 流尺寸到达前先按直播方向对齐封面，避免封面从整屏尺寸突然跳到实际画面区域。
+    private func liveCoverRect(in bounds: CGRect) -> CGRect {
+        guard bounds.width > 0, bounds.height > 0 else { return bounds }
+        let aspect: CGFloat = post?.live?.isPortrait == false ? 16.0 / 9.0 : 9.0 / 16.0
+        let size = aspect > bounds.width / bounds.height
+            ? CGSize(width: bounds.width, height: bounds.width / aspect)
+            : CGSize(width: bounds.height * aspect, height: bounds.height)
+        return CGRect(x: bounds.midX - size.width / 2, y: bounds.midY - size.height / 2, width: size.width, height: size.height)
     }
 
     // MARK: 放大
@@ -172,8 +240,9 @@ final class FeedCell: UICollectionViewCell {
     /// 比例不变，最多裁掉一成来铺满。
     /// strip 是右边系统竖排栏的宽度：先试着连它底下一起铺满，不行再铺满它左边；都不行就顶到边，不裁或者裁一成能差不多铺满才裁。
     static func mediaSize(_ post: Post, in box: CGSize, strip: CGFloat = 0, cropping: Bool = true) -> CGSize {
+        if post.live != nil { return CGSize(width: box.width - strip, height: box.height) }
         // 每张图比例不一样，玻璃条不跟着变，一直按铺满算
-        post.isGallery ? box : mediaSize(aspect: CGFloat(post.aspect), in: box, strip: strip, cropping: cropping)
+        return post.isGallery ? box : mediaSize(aspect: CGFloat(post.aspect), in: box, strip: strip, cropping: cropping)
     }
 
     static func mediaSize(aspect a: CGFloat, in box: CGSize, strip: CGFloat = 0, cropping: Bool = true) -> CGSize {
