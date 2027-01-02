@@ -3,6 +3,7 @@ import SwiftUI
 
 /// 设置里的「检测更新」
 struct UpdateRow: View {
+    let showRelease: (Updater.Release) -> Void
     @Environment(Router.self) private var router
     @State private var isChecking = false
     private let updater = Updater.shared
@@ -13,7 +14,7 @@ struct UpdateRow: View {
             isChecking = true
             Task {
                 defer { isChecking = false }
-                do { if let r = try await updater.check() { router.open(.update(r)) } else { router.say("已是最新版本") } } catch { router.say(error.localizedDescription) }
+                do { if let r = try await updater.check() { showRelease(r) } else { router.say("已是最新版本") } } catch { router.say(error.localizedDescription) }
             }
         } label: {
             HStack(spacing: 6) {

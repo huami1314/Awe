@@ -58,7 +58,6 @@ enum Route: Hashable {
     case listen(Listener)
     case author(Author)
     case chat(Conversation)
-    case update(Updater.Release)
     case search, me, messages, notices, strangers, settings
 }
 
@@ -253,7 +252,6 @@ struct RootView: View {
         case .notices: NoticesScreen().page()
         case .strangers: StrangersScreen().page()
         case .chat(let c): ChatScreen(c).page()
-        case .update(let r): UpdateScreen(release: r).page()
         case .settings: SettingsScreen().page(.grouped)
         }
     }

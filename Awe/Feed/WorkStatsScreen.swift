@@ -86,6 +86,7 @@ struct WorkStatsScreen: View {
     @Environment(\.dismiss) private var dismiss
     @AppStorage(TikHubSettings.enabledKey) private var enabled = false
     @AppStorage(TikHubSettings.revisionKey) private var revision = ""
+    @State private var showsSettings = false
     @State private var plays: Int?
     @State private var message: String?
     @State private var loading = false
@@ -116,10 +117,11 @@ struct WorkStatsScreen: View {
                         Button("查询 TikHub") { lookup(refresh: false) }.disabled(loading)
                         Button("刷新 TikHub（可能计费）") { lookup(refresh: true) }
                     }
-                    NavigationLink("第三方查询设置") { WorkStatisticsSettings() }
+                    Button("第三方查询设置") { showsSettings = true }
                 } footer: { Text(TikHubSettings.disclosure) }
             }
             .navigationTitle("作品数据")
+            .sheet(isPresented: $showsSettings) { SettingsDrawer(panel: .statistics) }
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button("完成") { dismiss() } } }
             .onChange(of: enabled) { _, _ in invalidate() }
             .onChange(of: cacheKey) { _, _ in invalidate() }
