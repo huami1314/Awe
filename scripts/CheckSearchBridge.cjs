@@ -37,7 +37,7 @@ const web = {
     {type: 9, aweme: photo}, {type: 1, aweme_info: ad},
     {type: 1, aweme_info: postB, is_ads: true},
     {type: 1, aweme_info: {desc: "无ID", video: {}}},
-    {type: 1, aweme_info: {aweme_id: 7725045107292532453, desc: "不精确ID", video: {}}},
+    {type: 1, aweme_info: {aweme_id: 1.5, desc: "非整数ID", video: {}}},
     {type: 4, user_list: "malformed"}, null],
   guide_search_words: [{word: query + "文案"}, {word: query + "文案"}, {word:""}, null]
 };
@@ -70,6 +70,12 @@ async function run(scope, response, cursor = "0", status = 200) {
   assert.equal(called.searchParams.get("offset"), "20");
   assert.equal(called.searchParams.get("search_id"), "search-id-long-123");
   assert.equal(result.cursor, "30|search-id-long-123");
+
+  // 直接传原始响应，避免测试代码先把长 ID 转成 JS Number 而丢失精度。
+  const raw = '{"status_code":0,"data":[{"aweme_info":{"aweme_id":7725045107292532453,"video":{}}},{"aweme_info":{"aweme_id":7.725045107292532e18,"video":{}}}]}';
+  ({result} = await run("all", raw));
+  assert.deepEqual(result.items.map(x => x.id), [postA.aweme_id], "preserve long integer IDs and reject unsafe floating-point IDs");
+  assert.equal(result.items[0].exactWorkID, true);
 
   // Mixed pages may contain only related users but still have an advancing cursor.
   ({result} = await run("all", {...web, data: [userCard]}));

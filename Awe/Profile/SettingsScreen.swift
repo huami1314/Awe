@@ -94,6 +94,7 @@ struct SettingsScreen: View {
                          + "\n开启「进入直播间后默认后台播放」后，进入直播间再回到主屏幕，直播音频会继续播放。")
                 }
                 danmaku
+                Section { NavigationLink("作品数据") { WorkStatisticsSettings().page(.grouped) } }
                 Section("下载") {
                     NavigationLink("第三方下载解析") { DownloadResolverSettings().page(.grouped) }
                 }

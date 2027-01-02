@@ -59,6 +59,8 @@ struct DYAweme: Identifiable, Codable, Equatable, Sendable {
     var diggItemType: Int { awemeType == 107 ? 1 : 0 }
     /// 作品原始发布时间（Unix 秒）；可选以兼容已保存的旧播放会话。
     var publishedAt: TimeInterval? = nil
+    /// 旧磁盘记录未验证过长 ID，第三方查询不使用它们。
+    var exactWorkID: Bool? = nil
     /// Optional work-level fields; old sessions remain decodable.
     var publicationCityCode: String? = nil
     var publicationCountry: String? = nil
@@ -1288,7 +1290,24 @@ final class DouyinBridge: NSObject, ObservableObject, WKNavigationDelegate {
       browser_name: 'Safari', browser_version: '26.0', browser_online: 'true', engine_name: 'WebKit', engine_version: '605.1.15',
       os_name: 'Mac OS', os_version: '10.15.7', cpu_core_num: '8', device_memory: '8', platform: 'PC', downlink: '10',
       effective_type: '4g', round_trip_time: '50' };
-    const parse = t => { try { return JSON.parse(t) } catch (e) { return null } };
+    // Preserve decimal work IDs before JavaScript converts long integers to Double.
+    // Match complete JSON strings, so escaped key text inside captions is not changed.
+    const parse = t => {
+      try {
+        const exact = typeof t === 'string' ? t.replace(/("(?:\\.|[^"\\])*")(\s*:\s*)([0-9]{16,})(?=\s*[,}])/g,
+          (all, key, sep, digits) => ['aweme_id', 'item_id'].includes(JSON.parse(key)) ? key + sep + '"' + digits + '"' : all) : t;
+        return JSON.parse(exact);
+      } catch (e) { return null }
+    };
+    const exactWorkID = v => typeof v === 'string' && /^[0-9]{1,20}$/.test(v) ? v :
+      Number.isSafeInteger(v) && v >= 0 ? String(v) : null;
+    const localPlayCount = a => {
+      const st = a.statistics || {}, work = exactWorkID(a.aweme_id);
+      if (!work || [st.aweme_id, st.item_id].some(id => id != null && exactWorkID(id) !== work)) return null;
+      const raw = st.play_count;
+      const n = typeof raw === 'string' && /^[0-9]+$/.test(raw) ? Number(raw) : raw;
+      return Number.isSafeInteger(n) && n >= 0 ? n : null;
+    };
     // 抖音安全 SDK 在 load 之后还要一会儿才接管 XHR；没接管就发写请求会不带 a_bogus 签名，
     // 服务端直接丢弃（200 空 body 或 403），而读接口不受影响。写接口一律先等它就绪。
     const sdkReady = async (ms) => {
@@ -1390,7 +1409,7 @@ final class DouyinBridge: NSObject, ObservableObject, WKNavigationDelegate {
       const fr = fastRate(v), fast = fr ? pickPlay(fr.play_addr.url_list) : null;
       const pd = v.play_addr || {};
       return {
-        id: String(a.aweme_id), desc: a.desc || '',
+        id: String(a.aweme_id), exactWorkID: exactWorkID(a.aweme_id) !== null, desc: a.desc || '',
         hashtagNames: [...new Set([...(a.text_extra || []).map(t => t.hashtag_name), ...(a.cha_list || []).map(t => t.cha_name)].filter(t => typeof t === 'string' && t.trim()))], width: v.width || 0, height: v.height || 0, duration: (v.duration || 0) / 1000,
         // ⚠️ 播放优先用重定向地址 /aweme/v1/play/：直连 CDN(douyinvod) 现在一律 403
         //（2026-11 实测新拉的数据也是 403），拿它起播会一直等到 AVPlayer 超时（10–30 秒黑屏）。
@@ -1415,7 +1434,7 @@ final class DouyinBridge: NSObject, ObservableObject, WKNavigationDelegate {
         publicationCityCode: typeof a.city === 'string' ? a.city : Number.isSafeInteger(a.city) ? String(a.city) : null,
         publicationCountry: a.region == null ? null : typeof a.region === 'string' ? a.region : '?',
         aiDeclaration: a.risk_infos && typeof a.risk_infos.content === 'string' && /(?:\bAI\b|人工智能)/i.test(a.risk_infos.content) ? (a.risk_infos.content.trim() || null) : null,
-        stats: { digg: st.digg_count || 0, comment: st.comment_count || 0, collect: st.collect_count || 0, share: st.share_count || 0, play: st.play_count == null ? null : Number(st.play_count) },
+        stats: { digg: st.digg_count || 0, comment: st.comment_count || 0, collect: st.collect_count || 0, share: st.share_count || 0, play: localPlayCount(a) },
         music: (a.music && a.music.title) || '',
         musicURL: galleryMusic(a),
         musicID: (a.music && (a.music.id_str || (a.music.id != null ? String(a.music.id) : ''))) || null,

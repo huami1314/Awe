@@ -1,0 +1,24 @@
+// SPDX-License-Identifier: GPL-3.0-only
+const {readFileSync} = require('node:fs');
+const assert = require('node:assert/strict');
+const path = require('node:path');
+const source = readFileSync(path.join(__dirname, '../Packages/AweCore/Sources/AweCore/Bridge/DouyinBridge.swift'), 'utf8');
+const body = source.slice(source.indexOf('    const parse = t => {'), source.indexOf('    // 抖音安全 SDK'));
+const {parse, exactWorkID, localPlayCount} = new Function(body + '\nreturn {parse, exactWorkID, localPlayCount};')();
+const id = '7725462847387471147';
+const work = parse('{"aweme_id":'+id+',"statistics":{"aweme_id":'+id+',"play_count":"123"}}');
+assert.equal(work.aweme_id, id);
+assert.equal(work.statistics.aweme_id, id);
+assert.equal(localPlayCount(work),123);
+assert.equal(localPlayCount(parse('{"aweme_id":'+id+',"statistics":{"item_id":7725462847387471148,"play_count":123}}')),null);
+assert.equal(localPlayCount({aweme_id:id,statistics:{play_count:true}}),null);
+assert.equal(localPlayCount({aweme_id:id,statistics:{play_count:-1}}),null);
+assert.equal(localPlayCount({aweme_id:id,statistics:{play_count:0}}),0);
+assert.equal(exactWorkID(Number(id)),null);
+assert.equal(exactWorkID(id),id);
+const text = '"aweme_id":'+id;
+assert.equal(parse(JSON.stringify({desc:text})).desc,text);
+assert.equal(parse('{"item_id":'+id+',"other":22}').item_id,id);
+assert.equal(parse('{"aweme_id":123}').aweme_id,123);
+assert.equal(parse('{"invalid":'),null);
+console.log('TikHub bridge checks passed');

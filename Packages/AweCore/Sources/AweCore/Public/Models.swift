@@ -89,6 +89,9 @@ public struct Post: Identifiable, Hashable, Sendable {
     public var comments: Int { raw.stats.comment }
     public var collects: Int { raw.stats.collect }
     public var shares: Int { raw.stats.share }
+    /// A long numeric identifier is safe only when decoded without JS rounding.
+    public var hasExactWorkID: Bool { raw.exactWorkID == true && live == nil }
+    public var playCount: Int? { hasExactWorkID ? raw.stats.play.flatMap { $0 > 0 ? $0 : nil } : nil }
     public var isLiked: Bool { (raw.userDigged ?? 0) > 0 }
     public var isCollected: Bool { (raw.isCollect ?? 0) > 0 }
     /// 作者主页置顶的作品
