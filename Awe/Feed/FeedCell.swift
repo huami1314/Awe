@@ -33,6 +33,9 @@ final class FeedCell: UICollectionViewCell {
     var systemRight: CGFloat = 0 { didSet { if systemRight != oldValue { setNeedsLayout() } } }
 
     var onTap: ((CGPoint) -> Void)?
+    /// 双指点按进/出完全沉浸
+    var onTwoTap: (() -> Void)? { didSet { zoom.onExitImmersive = onTwoTap } }
+    var isImmersive = false { didSet { zoom.isImmersive = isImmersive } }
     var onDoubleTap: ((CGPoint) -> Void)?
 
     override init(frame: CGRect) {
@@ -56,12 +59,16 @@ final class FeedCell: UICollectionViewCell {
         poke.onPoke = { [weak self] at in self.map { $0.onDoubleTap?($0.convert(at, from: nil)) } }
         let single = UITapGestureRecognizer(target: self, action: #selector(tapped))
         single.require(toFail: double)
-        [double, single, poke].forEach(contentView.addGestureRecognizer)
+        let twoTap = UITapGestureRecognizer(target: self, action: #selector(twoTapped))
+        twoTap.numberOfTouchesRequired = 2
+        [double, single, poke, twoTap].forEach(contentView.addGestureRecognizer)
     }
 
     required init?(coder: NSCoder) { fatalError() }
 
     @objc private func tapped(_ g: UITapGestureRecognizer) { if closesOnTap || !poke.isBusy { onTap?(g.location(in: self)) } }
+
+    @objc private func twoTapped() { onTwoTap?() }
 
     func configure(_ p: Post) {
         guard post?.id != p.id else { return }

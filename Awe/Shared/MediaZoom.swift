@@ -16,6 +16,9 @@ final class MediaZoom: NSObject, UIGestureRecognizerDelegate {
     var onSpread: (() -> Void)?
     var onZoom: ((Bool) -> Void)?
     var onExitClean: (() -> Void)?
+    /// 完全沉浸中：往里捏先退沉浸，不直接退清屏
+    var isImmersive = false
+    var onExitImmersive: (() -> Void)?
 
     init(in view: UIView, target: UIView) {
         contentView = view
@@ -58,8 +61,10 @@ final class MediaZoom: NSObject, UIGestureRecognizerDelegate {
             shift = CGPoint(x: now.x - mid.x - (from.at.x - mid.x - from.shift.x) * k, y: now.y - mid.y - (from.at.y - mid.y - from.shift.y) * k)
             zoomer.transform = CGAffineTransform(translationX: shift.x, y: shift.y).scaledBy(x: scale, y: scale)
         case .ended, .cancelled, .failed:
-            // 清屏里、没放大时往里捏一下 → 退出清屏（和左下角 ✕ 一样）
-            if stays, from.scale <= 1.01, g.state == .ended, g.scale < 0.82 {
+            // 完全沉浸里往里捏 → 退回清屏（或普通状态）；清屏里没放大时往里捏 → 退出清屏
+            if isClean, isImmersive, scale < 0.9 {
+                unzoom(); onExitImmersive?()
+            } else if stays, from.scale <= 1.01, g.state == .ended, g.scale < 0.82 {
                 scale = 1; shift = .zero
                 UIView.animate(springDuration: 0.4, bounce: 0.1, options: [.allowUserInteraction, .beginFromCurrentState]) { self.zoomer.transform = .identity }
                 drag.isEnabled = false
@@ -124,6 +129,6 @@ final class MediaZoom: NSObject, UIGestureRecognizerDelegate {
 
     func gestureRecognizerShouldBegin(_ g: UIGestureRecognizer) -> Bool {
         // 往外放大、已放大后继续调、或清屏里往里捏（退出清屏）才接；普通状态往里捏是系统的「缩回首页」，不抢
-        (g as? UIPinchGestureRecognizer).map { $0.scale > 1 || drag.isEnabled || (isClean && $0.scale < 1) } ?? true
+        (g as? UIPinchGestureRecognizer).map { $0.scale > 1 || drag.isEnabled || (isClean && (isImmersive || $0.scale < 1)) } ?? true
     }
 }

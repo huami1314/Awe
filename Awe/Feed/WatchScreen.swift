@@ -46,6 +46,12 @@ struct WatchScreen: View {
     private static func isStrip(_ side: CGFloat) -> Bool { side > 40 && !Orientation.shared.isSlab }
     /// 清屏后双指放大可停住查看细节。
     @State private var isClean = false
+    /// 完全沉浸：清屏再进一步，玻璃条、状态栏和全部界面都隐藏，只剩画面
+    @State private var isImmersive = false
+    /// 进沉浸前是不是已经在清屏，退出时回到那一层
+    @State private var immersiveFromClean = false
+    @AppStorage(PlaybackSettings.immersiveKey) private var immersiveSetting = false
+    private var immersiveOn: Bool { isImmersive && immersiveSetting }
     @AppStorage(PlaybackSettings.glassBarWidthKey) private var glassBarWidth = PlaybackSettings.glassBarDefaultWidth
     @AppStorage(PlaybackSettings.glassBarHeightKey) private var glassBarHeight = PlaybackSettings.glassBarDefaultHeight
     @State private var isZoomed = false
@@ -91,7 +97,7 @@ struct WatchScreen: View {
                 // 还没有作品时点空白处也能收起工具条，有了就由画面自己处理
                 Color(AmbientView.base).onTapGesture { showsTools = false }
                 pages(isLocked: theater) { m, isCurrent in
-                    FeedPager(model: m, isFront: isCurrent && isFront, scene: scenePhase, isClean: isClean && isCurrent, canZoom: fold == nil && !showsPanel && !writes,
+                    FeedPager(model: m, isFront: isCurrent && isFront, scene: scenePhase, isClean: isClean && isCurrent, isImmersive: immersiveOn && isCurrent, canZoom: fold == nil && !showsPanel && !writes,
                               // 键盘也算在 safe.bottom 里，画面不跟着它动
                               safe: UIEdgeInsets(top: safe.top, left: safe.leading, bottom: min(safe.bottom, 40), right: fold == nil || side == 0 ? rail : side),
                               // 面板直接盖在画面上，画面不动。只有半折时才分成两半，各占一边
@@ -100,6 +106,7 @@ struct WatchScreen: View {
                               isScrollEnabled: isWide || fold != nil || !showsPanel,
                               onDoubleTap: like, onTap: tapped,
                               onSpread: { withAnimation(Self.shrink) { isClean = true; showsTools = false; readsAll = false } },
+                              onTwoTap: { toggleImmersive() },
                               onZoom: { on in if isZoomed != on { withAnimation(Self.shrink) { isZoomed = on } } },
                               onExitClean: { withAnimation(Self.shrink) { isClean = false; isZoomed = false } },
                               topGap: showsChannels ? 50 : 0)
@@ -108,7 +115,7 @@ struct WatchScreen: View {
                     HeartLayer(hearts: hearts)
                 }
                 if isMain, router.stream == .nearby, Locator.shared.city == nil { CityMissing() } else { FeedPlaceholder(model: model) }
-                if fold == nil, let post = model.current {
+                if fold == nil, let post = model.current, !immersiveOn {
                     let box = CGSize(width: width, height: full)
                     let media = FeedCell.mediaSize(post, in: box, strip: rail).width
                     // 画面铺到系统栏底下时，玻璃条也跟着放宽；那一栏只占上半截
@@ -162,7 +169,7 @@ struct WatchScreen: View {
                         .animation(.smooth(duration: 0.35), value: hidesBar)
                 }
                 // 玻璃条被面板盖住，或者在半折的另一半时，图集的进度留在图下面
-                if fold != nil || below > 40 || docks, model.current?.isGallery == true {
+                if !immersiveOn, fold != nil || below > 40 || docks, model.current?.isGallery == true {
                     PageBar(clock: model.pool.clock).frame(maxWidth: 240).padding(.horizontal, 24)
                         .padding(.leading, docks ? Self.sideWidth + 12 + safe.leading : 0)
                         .padding(.trailing, fold == nil ? safe.trailing : side)
@@ -173,7 +180,7 @@ struct WatchScreen: View {
                         .transition(.opacity)
                 }
                 // 玻璃条被面板盖住的时候，倍速提示浮在画面上
-                if let b = model.pool.boost, model.current?.live == nil, below > 40 || docks {
+                if !immersiveOn, let b = model.pool.boost, model.current?.live == nil, below > 40 || docks {
                     SpeedLabel(speed: b, locks: locksSpeed).padding(.horizontal, 18).frame(height: 44).glassEffect(.regular, in: .capsule)
                         .padding(.top, safe.top + 12).padding(.trailing, safe.trailing)
                         .frame(maxHeight: .infinity, alignment: .top)
@@ -236,7 +243,7 @@ struct WatchScreen: View {
                   .padding(.horizontal, 14)
                   .padding(.top, safe.top + 2)
                   .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-              } else if isMain, !theater {
+              } else if isMain, !theater, !immersiveOn {
                   StreamFlash(stream: router.stream, isSwiping: isSwiping)
                       .position(x: (width - safe.trailing + safe.leading) / 2, y: press.barY)
               }
@@ -248,13 +255,13 @@ struct WatchScreen: View {
                                 badge: isMain ? router.allUnread : 0, isShown: sheetHeight <= 40 && !writes && scrub == nil) { isMain ? router.open(.messages) : router.back() }
                       .position(x: width - (isBeside ? 20 : 12) - CornerButtons.size.width / 2, y: bottom - CornerButtons.size.height / 2)
               }
-              WatchTools(model: model, isMain: isMain, press: press, namesOnRight: press.center.x < width / 2,
+              if !immersiveOn { WatchTools(model: model, isMain: isMain, press: press, namesOnRight: press.center.x < width / 2,
                          room: hasStrip ? full - press.center.y - (isWide ? 0 : Self.barBottom(safe) + CGFloat(glassBarHeight) - 10) : press.center.y, opensUp: !hasStrip, isOpen: $showsTools) { up in
                   isToolsUp = up
                   // 从底下长上来的面板会盖住工具条；停在旁边的不碍事
                   if up, !isWide { showsPanel = false }
               }
-              .position(press.center)
+              .position(press.center) }
               // 单独进来看的横屏视频：右上角放全屏入口（主流那条在频道栏旁边）
               if !isMain, isWideVideo, Orientation.shared.isSlab, !theater, !isClean, !showsPanel, !writes, sheetHeight <= 40 {
                   theaterEntry
@@ -279,7 +286,7 @@ struct WatchScreen: View {
             // 转屏、折叠以后按钮换了地方
             .onChange(of: geo.frame(in: .global)) { showsTools = false; channelMenuOpen = false }
             .onChange(of: turns) { _, on in Orientation.shared.allowLandscape(on, for: page) }
-            .onChange(of: fold != nil) { _, on in if on { isClean = false } }
+            .onChange(of: fold != nil) { _, on in if on { isClean = false; isImmersive = false } }
             .coordinateSpace(.named("watch"))
             .modifier(WallTransition(enabled: canShowWall && !theater) {
                 if router.path.last == .feed { router.back() }
@@ -329,6 +336,8 @@ struct WatchScreen: View {
             }
         }
         .immersive()
+        .statusBarHidden(immersiveOn)
+        .persistentSystemOverlays(immersiveOn ? .hidden : .automatic)
         .navigationBarBackButtonHidden()
         .navigationBarTitleDisplayMode(.inline)
         .onGeometryChange(for: Bool.self) { Self.isStrip(max($0.safeAreaInsets.leading, $0.safeAreaInsets.trailing)) } action: { hasStrip = $0; showsTools = false }
@@ -389,6 +398,22 @@ struct WatchScreen: View {
             .onChange(of: router.stream, dismiss)
             .onChange(of: Locator.shared.city?.code, dismiss)
             .transition(.identity)
+    }
+
+    /// 双指点按进/出完全沉浸。从普通状态进，退出回普通；从清屏进，退出回清屏
+    private func toggleImmersive() {
+        withAnimation(Self.shrink) {
+            if isImmersive {
+                isImmersive = false
+                if !immersiveFromClean { isClean = false; isZoomed = false }
+            } else if immersiveSetting {
+                immersiveFromClean = isClean
+                isClean = true
+                isImmersive = true
+                showsTools = false
+                readsAll = false
+            }
+        }
     }
 
     private var canShowWall: Bool {
