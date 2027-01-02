@@ -1290,12 +1290,13 @@ final class DouyinBridge: NSObject, ObservableObject, WKNavigationDelegate {
       browser_name: 'Safari', browser_version: '26.0', browser_online: 'true', engine_name: 'WebKit', engine_version: '605.1.15',
       os_name: 'Mac OS', os_version: '10.15.7', cpu_core_num: '8', device_memory: '8', platform: 'PC', downlink: '10',
       effective_type: '4g', round_trip_time: '50' };
-    // Preserve decimal work IDs before JavaScript converts long integers to Double.
-    // Match complete JSON strings, so escaped key text inside captions is not changed.
+    // 在 JSON.parse 把长 ID 舍入前转成字符串。只匹配对象开头或逗号后的键，
+    // 正文中的引号一定有转义。键名限定为 7 或 8 个字符，避免反复扫描长字符串。
     const parse = t => {
       try {
-        const exact = typeof t === 'string' ? t.replace(/("(?:\\.|[^"\\])*")(\s*:\s*)([0-9]{16,})(?=\s*[,}])/g,
-          (all, key, sep, digits) => ['aweme_id', 'item_id'].includes(JSON.parse(key)) ? key + sep + '"' + digits + '"' : all) : t;
+        const exact = typeof t === 'string' ? t.replace(/([,{]\s*)("(?:[a-z_]|\\u[0-9a-fA-F]{4}){7,8}")(\s*:\s*)([0-9]{16,})(?=\s*[,}])/g,
+          (all, prefix, key, sep, digits) => ['aweme_id', 'item_id'].includes(JSON.parse(key))
+            ? prefix + key + sep + '"' + digits + '"' : all) : t;
         return JSON.parse(exact);
       } catch (e) { return null }
     };

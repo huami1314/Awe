@@ -21,4 +21,14 @@ assert.equal(parse(JSON.stringify({desc:text})).desc,text);
 assert.equal(parse('{"item_id":'+id+',"other":22}').item_id,id);
 assert.equal(parse('{"aweme_id":123}').aweme_id,123);
 assert.equal(parse('{"invalid":'),null);
+// A quoted JSON payload is opaque, even when it contains thousands of escaped keys.
+const nested = '[' + Array(4000).fill('{"aweme_id":'+id+',"item_id":'+id+'}').join(',') + ']';
+const sample = '{"extra":'+JSON.stringify(nested)+',"aweme_id" : '+id+',"other":'+id+',"child":{"item_id":'+id+'}}';
+const parsed = parse(sample);
+assert.equal(parsed.extra, nested);
+assert.equal(parsed.aweme_id, id);
+assert.equal(parsed.child.item_id, id);
+assert.equal(typeof parsed.other, 'number');
+assert.equal(parse('{"aweme\\u005fid":'+id+'}').aweme_id, id);
+assert.equal(parse('{"item_id":'+id+'e1}').item_id, Number(id+'e1'));
 console.log('TikHub bridge checks passed');
